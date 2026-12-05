@@ -1545,7 +1545,7 @@ test('Telegram media cache patch evicts only unreferenced blob URLs and keeps di
 
     const win = read('electron/window.cjs');
     assert.match(win, /injectTelegramMediaCache/);
-    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'viewer-download-v15'/);
+    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'forum-folder-unread-v19'/);
     assert.match(win, /clearStorageData\(\{ origin: 'https:\/\/web\.telegram\.org', storages: \['cachestorage'\] \}\)/);
     assert.doesNotMatch(win, /storages: \[[^\]]*(?:cookies|indexdb|localstorage)/);
 });
@@ -2326,4 +2326,114 @@ test('chat avatars follow Telegram renaming its avatar image class', () => {
     assert.equal((common.match(/img:is\(\.Avatar__media,\.avatar-media\)/g) || []).length, 3);
     assert.doesNotMatch(common, /img\.Avatar__media'/);
     assert.match(read('electron/inject/ui/bootstrap.js'), /!image\.matches\([^\n]*\.Avatar__media, \.avatar-media/);
+});
+
+
+test('forum folder counters refresh when only topic metadata changes', () => {
+    const vm = require('node:vm');
+    const { patchFolderUnread } = require('../electron/tg-folder-unread.cjs');
+    const source = [
+        'const S={topicsInfoById:{},threadsByChatId:{}};',
+        'function changed(e){let active=!!(e.chats.listIds.active);return e.chats.topicsInfoById!==S.topicsInfoById}',
+        'function update(e){const y=e.messages.byChatId,A=Object.keys(y),v={};let changedCount=0;',
+        'A.forEach(r=>{const o=false,n=()=>false;if(true&&y[r]?.threadsById===S.threadsByChatId[r]&&!(o&&n(o)))return;',
+        'changedCount+=Object.values(e.chats.topicsInfoById[r].topicsById).some(t=>t.unreadCount>0)?1:0});',
+        'S.notifyExceptions=v,S.threadsByChatId=A.reduce((e,t)=>(e[t]=y[t]?.threadsById,e),{});return changedCount}',
+        '({changed,update});',
+    ].join('');
+    const patched = patchFolderUnread(source);
+    assert.notEqual(patched, source);
+    assert.equal(patchFolderUnread(patched), patched, 'do not apply the fix twice');
+    const {changed, update} = vm.runInNewContext(patched, { queueMicrotask });
+    const messages = {byChatId:{forum:{threadsById:{first:{unreadCount:1}}}}};
+    const staleTopics = {forum:{topicsById:{first:{unreadCount:1}}}};
+    const loadedTopics = {forum:{topicsById:{}}};
+    const realUnread = {forum:{topicsById:{second:{unreadCount:2},third:{unreadCount:0}},listedTopicIds:['third']}};
+    const state = topicsInfoById => ({chats:{topicsInfoById,listIds:{active:[]}},messages});
+    assert.equal(changed(state(staleTopics)), true);
+    assert.equal(update(state(staleTopics)), 1);
+    assert.equal(changed(state(staleTopics)), false, 'snapshot is updated');
+    assert.equal(changed(state(loadedTopics)), true, 'new topics are observed even with unchanged threads');
+    assert.equal(update(state(loadedTopics)), 0, 'removed cached topic no longer contributes');
+    assert.equal(update(state(realUnread)), 1, 'a real unread topic outside the current page still contributes');
+    assert.deepEqual(messages, {byChatId:{forum:{threadsById:{first:{unreadCount:1}}}}});
+    const noSnapshot = source.replace('S.notifyExceptions=v,', '');
+    assert.equal(patchFolderUnread(noSnapshot), noSnapshot, 'unknown bundle shapes are left unchanged');
+});
+
+
+test('folder synchronization reconciles only provisional forum counts', async () => {
+    const { createForumUnreadReconciler } = require('../electron/forum-unread-reconcile.cjs');
+    const ids = ['normal', 'loaded', 'empty', 'pending'];
+    const readState = { unreadCount: 35 };
+    const state = {
+        isSynced: false,
+        connectionState: 'connectionStateReady',
+        chats: {
+            listIds: { active: ids },
+            byId: Object.fromEntries(ids.map(id => [id, { isForum: id !== 'normal' }])),
+            topicsInfoById: { loaded: { listedTopicIds: [1] } },
+        },
+        messages: { byChatId: Object.fromEntries(ids.map(id => [id, {
+            threadsById: { '-1': { readState: id === 'empty' ? { unreadCount: 0 } : readState } },
+        }])) },
+    };
+    const calls = [], queued = [];
+    const onState = createForumUnreadReconciler(() => ({
+        getActions: () => ({ loadTopics: args => calls.push(args) }),
+    }), fn => queued.push(fn));
+    onState(state);
+    assert.equal(queued.length, 0);
+    state.isSynced = true;
+    onState(state);
+    onState(state);
+    assert.equal(queued.length, 1, 'one native state update queues a single reconciliation');
+    await queued.shift()();
+    assert.deepEqual(calls, [{ chatId: 'pending' }]);
+    const same = { ...state, chats: { ...state.chats, topicsInfoById: { ...state.chats.topicsInfoById } } };
+    onState(same);
+    await queued.shift()();
+    assert.equal(calls.length, 1, 'refresh of unrelated state does not duplicate a pending request');
+    assert.equal(readState.unreadCount, 35, 'reconciliation never rewrites read state');
+    const complete = { ...same, chats: { ...same.chats, topicsInfoById: { ...same.chats.topicsInfoById,
+        pending: { listedTopicIds: [5], topicsById: { 5: { id: 5 } } },
+    } } };
+    onState(complete);
+    await queued.shift()();
+    assert.equal(calls.length, 1, 'authoritative topics do not need a new request');
+});
+
+
+test('a complete forum snapshot survives restart without hiding newer unread state', () => {
+    const { createForumUnreadProof } = require('../electron/forum-unread-proof.cjs');
+    const proof = createForumUnreadProof();
+    const state = {
+        chats: {
+            listIds: { active: ['forum', 'other'] },
+            byId: { forum: { isForum: true } },
+            lastMessageIds: { all: { forum: 42 } },
+            topicsInfoById: { forum: { totalCount: 2, listedTopicIds: [5, 6], topicsById: { 5: {}, 6: {} } } },
+        },
+        messages: { byChatId: { forum: { threadsById: {
+            '-1': { readState: { unreadCount: 35, lastReadInboxMessageId: 24 } },
+            5: { readState: { unreadCount: 0 } },
+            6: { readState: { unreadCount: 2 } },
+        } } } },
+    };
+    const markers = proof.save(state);
+    assert.deepEqual(Object.keys(markers), ['forum']);
+    const restarted = { ...state, chats: { ...state.chats, topicsInfoById: {}, [proof.field]: markers } };
+    assert.deepEqual(proof.read(restarted, 'forum'), { unreadCount: 2, unreadMentionsCount: 0 });
+    assert.equal(proof.save(restarted).forum, markers.forum, 'cache can be rewritten during startup without losing its validation');
+    const dialogOnly = { ...restarted, messages: { byChatId: { forum: { threadsById: {
+        '-1': state.messages.byChatId.forum.threadsById['-1'],
+    } } } } };
+    assert.deepEqual(proof.read(dialogOnly, 'forum'), { unreadCount: 2, unreadMentionsCount: 0 });
+    assert.equal(proof.save(dialogOnly).forum, markers.forum, 'transient dialog refresh preserves the last verified result');
+    const next = { ...restarted, chats: { ...restarted.chats, lastMessageIds: { all: { forum: 43 } } } };
+    assert.equal(proof.read(next, 'forum'), undefined, 'a newer message invalidates cached proof');
+    assert.equal(proof.read({ ...restarted, messages: { byChatId: {} } }, 'forum'), undefined, 'missing thread data does not become zero');
+    state.chats.topicsInfoById.forum.totalCount = 3;
+    assert.equal(proof.save(state).forum, undefined, 'a partial topic list cannot be treated as complete');
+    assert.equal(state.messages.byChatId.forum.threadsById['-1'].readState.unreadCount, 35);
 });

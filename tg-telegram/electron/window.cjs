@@ -17,6 +17,7 @@ const { fetchTelegramWebAFallback } = require('./telegram-web-fallback.cjs');
 const { injectTelegramWorkerProxy } = require('./tg-flowseal-worker.cjs');
 const { injectTelegramExtendedPins, injectExtendedPinsPrelude } = require('./tg-extended-pins.cjs');
 const { injectTelegramMediaCache } = require('./tg-media-cache.cjs');
+const { injectFolderUnread } = require('./tg-folder-unread.cjs');
 const { injectTelegramNotifications } = require('./tg-notification-patch.cjs');
 const { injectTelegramForward } = require('./tg-forward-patch.cjs');
 const { injectTelegramComposer } = require('./tg-composer-patch.cjs');
@@ -44,7 +45,7 @@ function startupBackground(theme) {
     return theme === 'light' ? '#ffffff' : '#212121';
 }
 
-const WEB_ASSET_PATCH_REVISION = 'viewer-download-v15';
+const WEB_ASSET_PATCH_REVISION = 'forum-folder-unread-v19';
 async function refreshPatchedTelegramAssetCache(ses) {
     const marker = path.join(app.getPath('userData'), '.twd-web-assets-revision');
     try {
@@ -181,7 +182,7 @@ function createWindow(state, onTelegramLink, options = {}) {
         } catch (_) { return false; }
     });
 
-    const ASSET_TRANSFORMS = [injectTelegramWorkerProxy, injectTelegramExtendedPins, injectTelegramMediaCache, injectTelegramForward, injectTelegramComposer, injectTelegramViewerDownload, injectTelegramNotifications];
+    const ASSET_TRANSFORMS = [injectTelegramWorkerProxy, injectTelegramExtendedPins, injectTelegramMediaCache, injectFolderUnread, injectTelegramForward, injectTelegramComposer, injectTelegramViewerDownload, injectTelegramNotifications];
     function makeTelegramHandler(protocol) {
         return async (request) => {
             const url = request.url;
