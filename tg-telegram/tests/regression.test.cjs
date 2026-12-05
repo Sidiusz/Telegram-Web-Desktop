@@ -1545,7 +1545,7 @@ test('Telegram media cache patch evicts only unreferenced blob URLs and keeps di
 
     const win = read('electron/window.cjs');
     assert.match(win, /injectTelegramMediaCache/);
-    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'viewer-download-v14'/);
+    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'viewer-download-v15'/);
     assert.match(win, /clearStorageData\(\{ origin: 'https:\/\/web\.telegram\.org', storages: \['cachestorage'\] \}\)/);
     assert.doesNotMatch(win, /storages: \[[^\]]*(?:cookies|indexdb|localstorage)/);
 });
@@ -1564,7 +1564,7 @@ test('Telegram notification and media patches follow the November Web A build', 
     assert.doesNotMatch(patched.body, /!navigator\.serviceWorker\?\.controller\)return/, 'a missing SW controller no longer drops the notification');
     assert.equal(patchTelegramNotifications(patched.body).body, patched.body);
     assert.match(read('electron/tg-notification-patch.cjs'), /\(\?:lock\|useMultiaccountInfo\|index\)/);
-    assert.match(read('electron/tg-media-cache.cjs'), /\(\?:Checkbox\|Transition\|InputText\)/);
+    assert.match(read('electron/tg-media-cache.cjs'), /\(\?:Checkbox\|Transition\|InputText\|animatedAssets\)/);
 });
 
 test('Telegram notifications are not held hostage by avatar downloads or a missing SW controller', async () => {
@@ -1636,15 +1636,18 @@ test('composing an edit uses the caption limit and preserves oversized captions 
     const source = [
         'const markers=[`RemoveRichFormattingTitle`,`ComposerEmbeddedMessage`];',
         'function isMedia(message){return Boolean(message.content.photo||message.content.video)}',
-        'function submit(t,n,valid,send,clear){n&&(!t&&!isMedia(n)?null:(!t||valid(t))&&(send({messageList:n,text:t}),clear()))}',
+        'let c=[];',
+        'function submit(t,n,valid,send,clear){if(n){if(!t&&!isMedia(n))return;t&&!valid(t)||(send({messageList:n,text:t}),clear())}}',
         'function input({editingMessage:m,chatId:id,isCurrentUserPremium:p,captionLimit:limit,maxMessageLength:max}){',
         'let hasText=true,plain=true,over=true,richMax=32768,full=!!(hasText&&(!plain||p&&over));',
         'return {isRichOnlyContent:full,maxLength:p||full?richMax:max}}',
-        '({submit,input});',
+        'function setEntities(value){c=value}',
+        '({submit,input,setEntities});',
     ].join('');
-    const { submit, input } = vm.runInNewContext(patchTelegramComposer(source));
+    const { submit, input, setEntities } = vm.runInNewContext(patchTelegramComposer(source));
     const photo = { content: { photo: {} } };
     const link = { content: { webPage: {} } };
+    const plain = { content: { text: { text: 'unchanged', entities: [] } } };
     const limits = { captionLimit: 1024, maxMessageLength: 4096 };
     const valid = (text, hasCaption = false) => text.length <= (hasCaption ? limits.captionLimit : limits.maxMessageLength);
     let saved;
@@ -1666,6 +1669,24 @@ test('composing an edit uses the caption limit and preserves oversized captions 
     assert.equal(draft, '');
     edit(link, 1025);
     assert.equal(saved.length, 1025);
+
+    saved = undefined;
+    draft = 'unchanged';
+    submit(draft, plain, valid, ({ text }) => { saved = text; }, () => { draft = ''; });
+    assert.equal(saved, undefined, 'an unchanged plain-text edit is not submitted');
+    assert.equal(draft, 'unchanged', 'the editor remains open with its original text');
+    setEntities([{ type: 'bold' }]);
+    submit(draft, plain, valid, ({ text }) => { saved = text; }, () => { draft = ''; });
+    assert.equal(saved, 'unchanged', 'formatting-only changes are still submitted');
+});
+
+test('unchanged edit error toast is removed without touching other notifications', () => {
+    const bootstrap = read('electron/inject/ui/bootstrap.js');
+    assert.match(bootstrap, /function installUnchangedEditNoticeFilter\(\)/);
+    assert.match(bootstrap, /Сообщение не изменено/);
+    assert.match(bootstrap, /Новое содержание совпадает с текущим/);
+    assert.match(bootstrap, /notice\.remove\(\)/);
+    assert.match(bootstrap, /waitBody\(installUnchangedEditNoticeFilter\)/);
 });
 
 test('downloads never share a target path, never delete foreign files, and carry Mark-of-the-Web', () => {

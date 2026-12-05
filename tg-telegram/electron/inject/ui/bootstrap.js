@@ -33,6 +33,27 @@ function makeTrayPng(count){
 // Runs synchronously when body exists: a throw here must not abort the rest of the UI script (notification receiver).
 function waitBody(cb){const run=()=>{try{cb();}catch(e){console.error('[TWD-UI] startup step failed',e);}};if(document.body)run();else{const t=setInterval(()=>{if(document.body){clearInterval(t);run();}},50);}}
 
+function installUnchangedEditNoticeFilter(){
+    if(window.__twdUnchangedEditNoticeFilter)return;window.__twdUnchangedEditNoticeFilter=true;
+    const removeNotice=(node)=>{
+        if(!node)return;
+        const text=String(node.textContent||'').replace(/\s+/g,' ').trim();
+        if(!text.includes('Сообщение не изменено')||!text.includes('Новое содержание совпадает с текущим'))return;
+        const notice=node.closest&&node.closest('[role="alert"],[class*="Notification"],[class*="notification"],[class*="Toast"],[class*="toast"]');
+        if(notice)notice.remove();
+    };
+    const observer=new MutationObserver((records)=>records.forEach((record)=>{
+        if(record.type==='characterData')removeNotice(record.target.parentElement);
+        else record.addedNodes.forEach((node)=>{
+            if(node.nodeType!==1)return;
+            removeNotice(node);
+            if(node.isConnected)node.querySelectorAll('[role="alert"],[class*="Notification"],[class*="notification"],[class*="Toast"],[class*="toast"]').forEach(removeNotice);
+        });
+    }));
+    observer.observe(document.body,{childList:true,subtree:true,characterData:true});
+}
+waitBody(installUnchangedEditNoticeFilter);
+
 function installStartupThemeSync(){
     if(window.__twdStartupThemeSync)return;window.__twdStartupThemeSync=true;
     let last='';

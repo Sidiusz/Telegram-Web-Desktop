@@ -42,6 +42,10 @@ function patchComposer(source) {
     const [, editingMessage, premium, captionLimit] = props;
     const isCaption = `(${editingMessage}&&${hasMedia}(${editingMessage}))`;
     let body = source.replace(edit[0], `!${text}&&!${hasMedia}(${message})${between}${checkLength}(${text},${hasMedia}(${message}))`);
+    // Telegram otherwise submits an unchanged plain-text edit and closes the
+    // editor before the server responds with MESSAGE_NOT_MODIFIED.
+    body = body.replace(/if\((\w+)\)\{if\(!([\w$]+)&&!([\w$]+)\(\1\)\)/,
+        'if($1){if($1.content.text?.text==='+text+'&&!$1.content.text?.entities?.length&&!c?.length)return;if(!$2&&!$3($1))');
     const input = /(isRichOnlyContent:([\w$]+),maxLength:)([\w$]+\|\|[\w$]+\?[\w$]+:[\w$]+)/.exec(body);
     if (input) {
         body = body.replace(input[0], `${input[1]}${isCaption}?${captionLimit}:${input[3]}`);
