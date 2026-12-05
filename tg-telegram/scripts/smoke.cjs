@@ -178,6 +178,7 @@ async function telegramTarget(port) {
     );
     assert.equal(standardLayout, true);
 
+    // Supply the real chat button's base dimensions so login-page CSS cannot fill the test composer.
     // Real Web A stylesheets + a synthetic chat: the forward bar must not squeeze the input,
     // and inline media load/cancel must not open a save-to-disk card.
     await cdp.eval(`(async()=>{
@@ -192,25 +193,30 @@ async function telegramTarget(port) {
       host.innerHTML='<div id="MiddleColumn" style="position:relative;width:1200px;height:700px">'
         +'<div class="Message" data-message-id="11"><div class="media-inner interactive" id="smoke-m11"><i class="icon icon-download"></i>'
         +'<div class="media-loading"><div class="ProgressSpinner"><i class="icon icon-close"></i></div></div></div></div>'
-        +'<div class="middle-column-footer"><div class="Composer is-chat-composer shown mounted" id="smoke-composer">'
-        +'<div class="ComposerEmbeddedMessage open"><div class="ComposerEmbeddedMessage_inner"><div class="EmbeddedMessage"><div class="message-text">'
+        +'<div class="middle-column-footer"><div class="Composer is-chat-composer shown mounted" id="smoke-composer" style="flex-wrap:wrap">'
+        +'<div class="ComposerEmbeddedMessage open" style="flex:0 0 100%"><div class="ComposerEmbeddedMessage_inner"><div class="EmbeddedMessage"><div class="message-text">'
         +'<p class="embedded-text-wrapper">Forwarded channel post preview text</p></div></div></div></div>'
-        +'<div class="composer-wrapper"><div class="message-input-wrapper">'
+        +'<div class="composer-wrapper" style="flex:1 1 3rem;min-width:0"><div class="message-input-wrapper" style="display:flex">'
         +'<button class="Button composer-action-button round" style="width:3rem;height:3rem;flex-shrink:0"></button>'
         +'<div id="message-input-text" style="flex-grow:1;min-width:0"><div class="form-control" contenteditable="true">Message</div></div>'
         +'<button class="Button composer-action-button round" style="width:3rem;height:3rem;flex-shrink:0"></button></div></div>'
-        +'<button class="Button main-button"></button></div></div></div>';
+        +'<button class="Button main-button" style="width:3rem;height:3rem;flex:0 0 3rem"></button></div></div></div>';
       document.body.appendChild(host);
     })()`);
     const composerLayout = await cdp.eval(`(()=>{
-      const c=document.getElementById('smoke-composer'),w=c.querySelector('.composer-wrapper');
+      const c=document.getElementById('smoke-composer'),w=c.querySelector('.composer-wrapper'),input=w.querySelector('#message-input-text');
       const withBar=w.getBoundingClientRect().width;
+      const inputWithBar=input.getBoundingClientRect().width,wrapWithBar=getComputedStyle(c).flexWrap;
       c.querySelector('.ComposerEmbeddedMessage').remove();
       const plain=w.getBoundingClientRect().width;
-      return {withBar:Math.round(withBar),plain:Math.round(plain),composer:Math.round(c.getBoundingClientRect().width)};
+      return {withBar:Math.round(withBar),plain:Math.round(plain),composer:Math.round(c.getBoundingClientRect().width),input:Math.round(input.getBoundingClientRect().width),inputWithBar:Math.round(inputWithBar),wrapWithBar,wrapWithoutBar:getComputedStyle(c).flexWrap};
     })()`);
     assert.ok(composerLayout.plain > composerLayout.composer * 0.8, `plain composer input is full width: ${JSON.stringify(composerLayout)}`);
     assert.equal(composerLayout.withBar, composerLayout.plain, 'forward/reply bar must not shrink the input');
+    assert.ok(composerLayout.input > composerLayout.composer * 0.7, 'the editable field must have usable width');
+    assert.equal(composerLayout.inputWithBar, composerLayout.input, 'the editable field must not shrink under the preview');
+    assert.equal(composerLayout.wrapWithBar, 'wrap', 'the preview needs a separate row');
+    assert.equal(composerLayout.wrapWithoutBar, 'nowrap', 'the injected desktop layout must keep plain controls on one row');
     const reactions = await cdp.eval(`(()=>{
       const message=document.createElement('div');message.className='Message';
       message.innerHTML='<div class="message-content-wrapper"><div class="message-content media has-adaptive-width" style="width:255px;height:100px"></div>'
