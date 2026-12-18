@@ -119,7 +119,7 @@ async function telegramTarget(port) {
     const text = String(chunk);
     log = (log + text).slice(-30000);
     for (const line of text.split(/\r?\n/)) {
-      if (/\[(?:TWD-NOTIF|TWD-MEMORY|TG-PROXY-BRIDGE)\]/.test(line)) events = (events + line + '\n').slice(-200000);
+      if (/\[(?:TWD-NOTIF|TWD-MEMORY|TWD-COMPOSER|TWD-FORUM|TG-PROXY-BRIDGE)\]/.test(line)) events = (events + line + '\n').slice(-200000);
     }
   };
   child.stdout.on('data', collect);
@@ -149,7 +149,7 @@ async function telegramTarget(port) {
     await waitFor(() => /\[TWD-MEMORY\] Telegram media cache LRU installed/.test(events), 30000, 'Telegram media cache bundle patch');
     await waitFor(() => /\[TG-PROXY-BRIDGE\] \S+ control route returned MTProto data/.test(events), 45000, 'MTProto through embedded proxy bridge');
     const bundleHooks = await waitFor(
-      () => cdp.eval('typeof window.__twdMediaCacheStats==="function"&&typeof window.__twdConsumeSwNotification==="function"&&!!window.__twdTelegramRuntime&&typeof window.__twdTelegramRuntime.getGlobal()==="object"'),
+      () => cdp.eval('typeof window.__twdMediaCacheStats==="function"&&typeof window.__twdConsumeSwNotification==="function"&&!!window.__twdTelegramRuntime&&typeof window.__twdTelegramRuntime.getGlobal()==="object"&&typeof window.__twdTelegramRuntime.setGlobal==="function"'),
       20000,
       'patched Telegram modules in page'
     );
@@ -185,7 +185,7 @@ async function telegramTarget(port) {
       const html=await (await fetch('/a/')).text();
       const found=new Set([...html.matchAll(/assets\\/([\\w.-]+\\.css)/g)].map(m=>m[1]));
       for(const m of html.matchAll(/assets\\/([\\w.-]+\\.js)/g)){
-        try{for(const c of (await (await fetch('/a/assets/'+m[1])).text()).matchAll(/(?:useConnectionStatus|main)-[\\w-]+\\.css/g))found.add(c[0]);}catch(_){}
+        try{for(const c of (await (await fetch('/a/assets/'+m[1])).text()).matchAll(/(?:useConnectionStatus|useLongPress|main)-[\\w-]+\\.css/g))found.add(c[0]);}catch(_){}
       }
       for(const f of found){const l=document.createElement('link');l.rel='stylesheet';l.href='/a/assets/'+f;document.head.appendChild(l);await new Promise(r=>{l.onload=l.onerror=r;});}
       const host=document.createElement('div');host.id='twd-smoke-chat';
@@ -193,7 +193,7 @@ async function telegramTarget(port) {
       host.innerHTML='<div id="MiddleColumn" style="position:relative;width:1200px;height:700px">'
         +'<div class="Message" data-message-id="11"><div class="media-inner interactive" id="smoke-m11"><i class="icon icon-download"></i>'
         +'<div class="media-loading"><div class="ProgressSpinner"><i class="icon icon-close"></i></div></div></div></div>'
-        +'<div class="middle-column-footer"><div class="Composer is-chat-composer shown mounted" id="smoke-composer" style="flex-wrap:wrap">'
+         +'<div class="middle-column-footer"><div class="Composer is-chat-composer shown mounted" id="smoke-composer">'
         +'<div class="ComposerEmbeddedMessage open" style="flex:0 0 100%"><div class="ComposerEmbeddedMessage_inner"><div class="EmbeddedMessage"><div class="message-text">'
         +'<p class="embedded-text-wrapper">Forwarded channel post preview text</p></div></div></div></div>'
         +'<div class="composer-wrapper" style="flex:1 1 3rem;min-width:0"><div class="message-input-wrapper" style="display:flex">'
@@ -216,7 +216,90 @@ async function telegramTarget(port) {
     assert.ok(composerLayout.input > composerLayout.composer * 0.7, 'the editable field must have usable width');
     assert.equal(composerLayout.inputWithBar, composerLayout.input, 'the editable field must not shrink under the preview');
     assert.equal(composerLayout.wrapWithBar, 'wrap', 'the preview needs a separate row');
-    assert.equal(composerLayout.wrapWithoutBar, 'nowrap', 'the injected desktop layout must keep plain controls on one row');
+    assert.equal(composerLayout.wrapWithoutBar, 'wrap', 'a preview must be able to occupy a new row when added');
+    const longUrlLayout = await cdp.eval(`(()=>{
+      const c=document.getElementById('smoke-composer');
+      const input=c.querySelector('#message-input-text'),plainInput=input.getBoundingClientRect().width;
+      const preview=document.createElement('div');preview.className='twd-composer-link-preview';
+      const a=document.createElement('a');a.href='https://example.com/'+('segment'.repeat(90));a.textContent=a.href;
+      preview.appendChild(a);c.prepend(preview);
+      const cr=c.getBoundingClientRect(),pr=preview.getBoundingClientRect(),ar=a.getBoundingClientRect();
+      const ir=input.getBoundingClientRect();
+      const result={composer:Math.round(cr.width),preview:Math.round(pr.width),anchor:Math.round(ar.width),previewScroll:preview.scrollWidth,previewClient:preview.clientWidth,
+        sameInputWidth:Math.abs(plainInput-ir.width)<1,separateRow:pr.bottom<=ir.top,break:getComputedStyle(a).overflowWrap};
+      preview.remove();return result;
+    })()`);
+    assert.ok(longUrlLayout.preview <= longUrlLayout.composer + 1, `long URL preview fits its composer: ${JSON.stringify(longUrlLayout)}`);
+    assert.ok(longUrlLayout.sameInputWidth && longUrlLayout.separateRow, `link preview leaves the full editor row: ${JSON.stringify(longUrlLayout)}`);
+    assert.ok(longUrlLayout.previewScroll <= longUrlLayout.previewClient + 1, `long URL has no intrinsic overflow: ${JSON.stringify(longUrlLayout)}`);
+    assert.equal(longUrlLayout.break, 'anywhere');
+    const longMessageUrl = await cdp.eval(`(()=>{
+      const host=document.querySelector('#twd-smoke-chat #MiddleColumn');
+      const message=document.createElement('div');message.className='Message';message.style.cssText='width:520px;max-width:100%;display:flex';
+      message.innerHTML='<div class="message-content-wrapper" style="width:100%;min-width:0"><div class="message-content text" style="width:100%;min-width:0">'
+        +'<div class="text-content"><a href="https://example.com/'+('unbroken'.repeat(100))+'">https://example.com/'+('unbroken'.repeat(100))+'</a></div></div></div>';
+      host.appendChild(message);
+      const bubble=message.querySelector('.message-content'),text=message.querySelector('.text-content'),link=text.querySelector('a');
+      const result={message:message.clientWidth,bubble:bubble.clientWidth,bubbleScroll:bubble.scrollWidth,text:text.clientWidth,textScroll:text.scrollWidth,
+        link:link.clientWidth,linkScroll:link.scrollWidth,break:getComputedStyle(link).overflowWrap};
+      message.remove();return result;
+    })()`);
+    assert.ok(longMessageUrl.bubbleScroll <= longMessageUrl.bubble + 1, `message bubble stays within its column: ${JSON.stringify(longMessageUrl)}`);
+    assert.ok(longMessageUrl.textScroll <= longMessageUrl.text + 1, `message text wraps an unbroken URL: ${JSON.stringify(longMessageUrl)}`);
+    assert.equal(longMessageUrl.break, 'anywhere');
+
+    const pasteLayout = await cdp.eval(`(async()=>{
+      const host=document.createElement('div');host.id='twd-smoke-paste';
+      host.style.cssText='position:fixed;left:0;top:0;width:720px;height:520px;z-index:2147483600;display:flex;flex-direction:column;background:#222';
+      host.innerHTML='<div id="MiddleColumn" style="width:100%;height:100%;display:flex;flex-direction:column;min-height:0">'
+        +'<div class="MessageList" style="flex:1 1 auto;min-height:0;overflow:auto;overflow-anchor:auto"><div id="twd-paste-history-top" style="height:100px"></div>'
+        +Array.from({length:40},(_,i)=>'<div class="Message" data-message-id="'+i+'" style="height:58px">message '+i+'</div>').join('')+'</div>'
+        +'<div class="middle-column-footer" style="flex:0 0 auto"><div class="Composer" style="display:flex;flex-direction:column">'
+        +'<div class="composer-wrapper" style="min-width:0"><div id="editable-message-text" contenteditable="true" style="min-height:32px;white-space:pre-wrap">draft</div></div>'
+        +'</div></div></div>';
+      document.body.appendChild(host);
+      const list=host.querySelector('.MessageList'),editor=host.querySelector('[contenteditable]');
+      const footer=host.querySelector('.middle-column-footer');
+      list.style.setProperty('position','relative','important');
+      list.style.setProperty('height','auto','important');
+      list.style.setProperty('flex','1 1 auto','important');
+      list.style.setProperty('min-height','0','important');
+      footer.style.setProperty('position','relative','important');
+      footer.style.setProperty('flex','0 0 auto','important');
+      list.scrollTop=720;const initial=list.scrollTop,initialHeight=list.clientHeight;
+      const visible=()=>[...list.querySelectorAll('.Message[data-message-id]')].find(el=>el.getBoundingClientRect().bottom>list.getBoundingClientRect().top+1);
+      const anchor=visible(),anchorId=anchor?.getAttribute('data-message-id'),anchorTop=anchor?.getBoundingClientRect().top;
+      const samples=[
+        'The sample scene uses three shared prefabs.\\n- [Post](D:/Example Project/Assets/Models/Fence/Prefabs/Post.prefab)\\n- [Straight fence](D:/Example Project/Assets/Models/Fence/Prefabs/Straight.prefab)\\n- [Corner fence](D:/Example Project/Assets/Models/Fence/Prefabs/Corner.prefab)\\nChanging a shared collider updates every instance.\\n\\nAll positions, rotations and scales are preserved.',
+        '**Formatted text**\\n\\n- one\\n- two\\n- three\\n\\nhttps://example.com/'+('long-segment'.repeat(30)),
+        'Repeated paste with multiple paragraphs\\n'.repeat(45)
+      ];
+      let caretAtEnd=true;
+      for(const text of samples){
+        editor.focus();editor.textContent=editor.textContent+'\\n'+text;
+        editor.style.setProperty('height',Math.min(160,32+editor.textContent.split('\\n').length*20)+'px','important');
+        editor.style.setProperty('max-height','160px','important');
+        const range=document.createRange();range.selectNodeContents(editor);range.collapse(false);
+        const selection=getSelection();selection.removeAllRanges();selection.addRange(range);
+        caretAtEnd=caretAtEnd&&selection.anchorOffset===editor.childNodes.length;
+      }
+      const top=document.getElementById('twd-paste-history-top');top.style.height='148px';
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      const anchorAfter=visible(),anchorAfterTop=anchorAfter?.getBoundingClientRect().top;
+      list.scrollTop=list.scrollHeight-list.clientHeight;
+      const bottomGap=list.scrollHeight-list.clientHeight-list.scrollTop;
+      return {initial,after:list.scrollTop,initialHeight,finalHeight:list.clientHeight,editorHeight:editor.getBoundingClientRect().height,
+        anchor:getComputedStyle(list).overflowAnchor,anchorId,anchorAfterId:anchorAfter?.getAttribute('data-message-id'),anchorDelta:anchorAfterTop-anchorTop,
+        bottomGap,caretAtEnd,passes:samples.length,content:editor.textContent.includes('All positions, rotations and scales are preserved.')};
+    })()`);
+    assert.equal(pasteLayout.anchor, 'auto', `the message list keeps browser scroll anchoring enabled: ${JSON.stringify(pasteLayout)}`);
+    assert.equal(pasteLayout.anchorAfterId, pasteLayout.anchorId, `the same message remains the visible anchor after composer reflow: ${JSON.stringify(pasteLayout)}`);
+    assert.ok(Math.abs(pasteLayout.anchorDelta) <= 1, `composer growth preserves the visible message position: ${JSON.stringify(pasteLayout)}`);
+    assert.equal(pasteLayout.bottomGap, 0, `the list remains at the bottom when the reader was at the bottom: ${JSON.stringify(pasteLayout)}`);
+    assert.ok(pasteLayout.editorHeight > 48, `the editor expands for multi-paragraph content: ${JSON.stringify(pasteLayout)}`);
+    assert.equal(pasteLayout.passes, 3);
+    assert.equal(pasteLayout.content, true, 'the sample with formatted paths survives a rich paste');
+    await cdp.eval('document.getElementById("twd-smoke-paste").remove()');
     const reactions = await cdp.eval(`(()=>{
       const message=document.createElement('div');message.className='Message';
       message.innerHTML='<div class="message-content-wrapper"><div class="message-content media has-adaptive-width" style="width:255px;height:100px"></div>'
@@ -372,7 +455,7 @@ async function telegramTarget(port) {
     }).then(()=>true)`);
     const popupTarget = await waitFor(async () => {
       const list = await jsonGet(port, '/json/list');
-      return list.find(x => x.type === 'page' && /^data:text\/html/.test(x.url)) || null;
+      return list.find(x => x.type === 'page' && x.url === 'twd-notification://popup/') || null;
     }, 10000, 'notification popup renderer');
     const popupCdp = new Cdp(popupTarget.webSocketDebuggerUrl);
     await popupCdp.open();
@@ -395,7 +478,7 @@ async function telegramTarget(port) {
     await cdp.eval('window.__twdConsumeSwNotification({type:"showMessageNotification",payload:{title:"TWD sink",body:"no controller path",chatId:"1",messageId:"99"}})');
     const sinkPopup = await waitFor(async () => {
       const list = await jsonGet(port, '/json/list');
-      const target = list.find(x => x.type === 'page' && /^data:text\/html/.test(x.url));
+      const target = list.find(x => x.type === 'page' && x.url === 'twd-notification://popup/');
       if (!target) return null;
       assert.notEqual(target.id, popupTarget.id, 'the post-idle notification uses a fresh window');
       const c = new Cdp(target.webSocketDebuggerUrl);

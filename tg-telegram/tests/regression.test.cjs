@@ -10,6 +10,7 @@ const read = rel => fs.readFileSync(path.join(root, rel), 'utf8');
 const { normalizeToTg, getTgUrlFromArgs, isTelegramWebLink } = require('../electron/deep-links.cjs');
 const { sanitizeFilename } = require('../electron/utils.cjs');
 const { patchTelegramMediaCache } = require('../electron/tg-media-cache.cjs');
+const { patchTelegramComposer } = require('../electron/tg-composer-patch.cjs');
 
 test('Telegram deep links normalize without launching anything', () => {
     assert.equal(normalizeToTg('tg://resolve?domain=microsoft_help_bot'), 'tg://resolve?domain=microsoft_help_bot');
@@ -665,6 +666,7 @@ test('proxy worker routing is wrapper-based and keeps bridge credentials out of 
     assert.doesNotMatch(preload, /__twdProxyRouter/);
     assert.doesNotMatch(preload, /window\.__twdProxyChannel/);
     assert.match(worker, /workerProxyChannel/);
+    assert.match(worker, /patchStaleChannelRestriction\(source\)/);
     assert.match(worker, /getProxyBootstrap/);
     assert.match(worker, /__TWD_PROXY_BOOTSTRAP__/);
     assert.match(runtime, /let cfg = __TWD_PROXY_BOOTSTRAP__/);
@@ -674,6 +676,56 @@ test('proxy worker routing is wrapper-based and keeps bridge credentials out of 
     assert.match(runtime, /construct\(Target, args, newTarget\)/);
     assert.match(runtime, /channel\.postMessage\(\{ __twdProxyHello: true \}\)/);
     assert.doesNotMatch(runtime, /globalThis\.__twdFlowsealRoute|globalThis\.__twdFlowsealAttach/);
+});
+
+test('late CHANNEL_PRIVATE history errors cannot restrict a chat after its request scope is aborted', async () => {
+    const { patchStaleChannelRestriction } = require('../electron/tg-flowseal-worker.cjs');
+    const source = [
+        'async function rpc(e,t={}){let{shouldThrow:n,shouldIgnoreErrors:a,abortControllerChatId:o,abortControllerThreadId:s}=t,d;',
+        'if(o){let e=scope(o);d=s?e.getThreadSignal(s):e.signal}',
+        'try{let t=await client.invoke(e,i,d,c);return t}catch(t){if(a)return;if((t instanceof Error?t.message:t.errorMessage)===`FROZEN`)return;if(n)throw t;Z(t)}}',
+        'async function history(chatId,threadId){try{await rpc({className:`messages.GetHistory`},{shouldThrow:true,abortControllerChatId:chatId,abortControllerThreadId:threadId})}',
+        'catch(e){if(e.errorMessage===`CHANNEL_PRIVATE`)Z(`restricted`)}}',
+    ].join('');
+    const patched = patchStaleChannelRestriction(source);
+    assert.equal(patched.patched, true);
+    assert.equal(patchStaleChannelRestriction(patched.body).body, patched.body, 'patch is idempotent');
+
+    const updates = [];
+    let rejectRequest;
+    const chat = new AbortController();
+    const topic = new AbortController();
+    const context = {
+        i: undefined,
+        c: undefined,
+        scope: () => ({ signal: chat.signal, getThreadSignal: () => topic.signal }),
+        Z: update => updates.push(update),
+        client: { invoke: () => new Promise((_, reject) => { rejectRequest = reject; }) },
+    };
+    const { rpc, history } = vm.runInNewContext(`${patched.body};({rpc,history})`, context);
+    const denied = { errorMessage: 'CHANNEL_PRIVATE' };
+    const staleTopic = history('forum', 2);
+    topic.abort();
+    rejectRequest(denied);
+    await staleTopic;
+    assert.deepEqual(updates, []);
+
+    const currentRequest = history('forum');
+    rejectRequest(denied);
+    await currentRequest;
+    assert.deepEqual(updates, ['restricted'], 'a current request still reports denied access');
+
+    const staleChatRequest = rpc({ className: 'channels.GetParticipants' }, { abortControllerChatId: 'forum' });
+    chat.abort();
+    rejectRequest(denied);
+    await staleChatRequest;
+    const background = rpc({ className: 'messages.GetMessagesViews' });
+    rejectRequest(denied);
+    await background;
+    const explicit = rpc({ className: 'channels.JoinChannel' });
+    rejectRequest(denied);
+    await explicit;
+    assert.deepEqual(updates, ['restricted', denied], 'background metadata does not open a global dialog');
 });
 
 test('proxy runtime routes the first Telegram socket from synchronous bootstrap', () => {
@@ -1545,14 +1597,17 @@ test('Telegram media cache patch evicts only unreferenced blob URLs and keeps di
 
     const win = read('electron/window.cjs');
     assert.match(win, /injectTelegramMediaCache/);
-    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'forum-folder-unread-v19'/);
+    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'desktop-1\.3\.12-web-a'/);
+    assert.match(win, /await ses\.clearCache\(\)/, 'a patch revision invalidates ordinary HTTP cache entries too');
     assert.match(win, /clearStorageData\(\{ origin: 'https:\/\/web\.telegram\.org', storages: \['cachestorage'\] \}\)/);
     assert.doesNotMatch(win, /storages: \[[^\]]*(?:cookies|indexdb|localstorage)/);
 });
 
-test('Telegram notification and media patches follow the November Web A build', () => {
+test('Telegram notification and media patches discover modules in current hashed Vite chunks', () => {
     const { patchTelegramNotifications } = require('../electron/tg-notification-patch.cjs');
-    const sample = 'function L(){return globalThis.state}function B(){return globalThis.actions}function j(){return{hasWebNotifications:!0}}' +
+    const sample = 'let lu;function L(){return globalThis.state}function B(){return globalThis.actions}' +
+        'function S(e,t){typeof e==`object`&&e!==lu&&(lu=e,t?.forceSyncOnIOs&&(globalThis.state=e))}' +
+        'function j(){return{hasWebNotifications:!0}}' +
         'async function Iu({chat:e,message:t,isReaction:n=!1}){let r=L(),{hasWebNotifications:i}=j(r);if(!i)return;let l=xu();' +
         'if(l&&!navigator.serviceWorker?.controller)return;let d=L().passcode.isScreenLocked?void 0:await Nu(e),{title:f,body:p}=Mu(e,t),' +
         'm=l?await Fl().catch(()=>void 0):void 0;if(m)navigator.serviceWorker.controller?.postMessage({type:`showMessageNotification`,' +
@@ -1561,16 +1616,20 @@ test('Telegram notification and media patches follow the November Web A build', 
     assert.deepEqual({ ...patched, body: undefined }, { body: undefined, iconPatched: true, sinkPatched: true, gatePatched: true, runtimeExposed: true });
     assert.match(patched.body, /let d=L\(\)\.passcode\.isScreenLocked\?void 0:await __twdNotifyIcon\(\(\)=>Nu\(e\)\)/);
     assert.match(patched.body, /if\(m\)__twdNotifySink\(\{type:`showMessageNotification`/);
+    assert.match(patched.body, /setGlobal:\(state,options\)=>S\(state,options\)/);
     assert.doesNotMatch(patched.body, /!navigator\.serviceWorker\?\.controller\)return/, 'a missing SW controller no longer drops the notification');
     assert.equal(patchTelegramNotifications(patched.body).body, patched.body);
     assert.match(read('electron/tg-notification-patch.cjs'), /\(\?:lock\|useMultiaccountInfo\|index\)/);
-    assert.match(read('electron/tg-media-cache.cjs'), /\(\?:Checkbox\|Transition\|InputText\|animatedAssets\)/);
+    const { MEDIA_CHUNK_RE } = require('../electron/tg-media-cache.cjs');
+    assert.equal(MEDIA_CHUNK_RE.test('/a/assets/new-hash.js'), true, 'media patch scans current hashed asset chunks by module marker');
 });
 
 test('Telegram notifications are not held hostage by avatar downloads or a missing SW controller', async () => {
     const { patchTelegramNotifications } = require('../electron/tg-notification-patch.cjs');
-    const sample = 'async function gt(e){return globalThis.avatar(e)}function K(){return!0}' +
-        'function G(){return globalThis.state}function A(){return globalThis.actions}function W(){return{hasWebNotifications:!0}}' +
+    const sample = 'let lu;async function gt(e){return globalThis.avatar(e)}function K(){return!0}' +
+        'function G(){return lu||globalThis.state}function A(){return globalThis.actions}' +
+        'function S(e,t){typeof e==`object`&&e!==lu&&(lu=e,t?.forceSyncOnIOs&&(globalThis.state=e))}' +
+        'function W(){return{hasWebNotifications:!0}}' +
         'async function yt({chat:e,message:t,isReaction:r=!1}){let i=G(),{hasWebNotifications:a}=W(i);if(!t)return;' +
         'let d=await gt(e),{title:f,body:p}={title:`T`,body:`B`};if(K())navigator.serviceWorker?.controller&&' +
         'navigator.serviceWorker.controller.postMessage({type:`showMessageNotification`,payload:{title:f,body:p,icon:d,chatId:e.id}});' +
@@ -1596,6 +1655,18 @@ test('Telegram notifications are not held hostage by avatar downloads or a missi
     context.actions = { openChat() {} };
     assert.equal(context.__twdTelegramRuntime.getGlobal(), context.state);
     assert.equal(context.__twdTelegramRuntime.getActions(), context.actions);
+    context.__twdTelegramRuntime.setGlobal({ chats: { corrected: true } });
+    assert.equal(context.__twdTelegramRuntime.getGlobal().chats.corrected, true,
+        'the desktop runtime can commit an immutable Telegram state correction');
+    const fallback = sample.replace(
+        'function S(e,t){typeof e==`object`&&e!==lu&&(lu=e,t?.forceSyncOnIOs&&(globalThis.state=e))}',
+        'async function customEmoji(e){let t=G();let n=await api(`fetchCustomEmoji`,{documentId:[e]});'
+        + 'n&&(t=G(),t={...t,customEmojis:{...t.customEmojis,byId:{...t.customEmojis.byId,...keyBy(n,`id`)}}},importedSetter(t))}',
+    );
+    const fallbackPatch = patchTelegramNotifications(fallback);
+    assert.equal(fallbackPatch.runtimeExposed, true);
+    assert.match(fallbackPatch.body, /setGlobal:\(state,options\)=>importedSetter\(state,options\)/);
+    assert.equal(patchTelegramNotifications(fallback.replace('n&&(t=G()', 'n&&(t=differentStore()')).runtimeExposed, false);
     await context.notify({ chat: { id: '-100' }, message: { id: 7 } });
     assert.ok(Date.now() - startedAt < 3000, 'a hung avatar download is bounded');
     const core = read('electron/inject/ui/core.js');
@@ -1609,7 +1680,7 @@ test('Telegram notifications are not held hostage by avatar downloads or a missi
     assert.match(intercept, /function scheduleOrphanDrain\(\)/);
     const popup = read('electron/notification.cjs');
     assert.match(popup, /Promise\.race\(\[a\.finished\.catch\(function\(\)\{\}\),wait\(duration\+250\)\]\)/);
-    assert.match(popup, /win\.webContents\.on\('did-fail-load', \(\) => recoverDelivery\(win,/);
+    assert.match(popup, /win\.webContents\.on\('did-fail-load', [^\n]*\n\s*if \(isMainFrame\) recoverDelivery\(win,/);
     assert.match(popup, /setTimeout\(\(\) => recoverDelivery\(win, 'page load timed out'\), READY_TIMEOUT_MS\)/);
     const bootstrap = read('electron/inject/ui/bootstrap.js');
     assert.match(bootstrap, /chatTypeLoad=new Promise\(function\(resolve\)\{\s*\/\/[^\n]*\n\s*setTimeout\(resolve,3000\);/);
@@ -1628,7 +1699,29 @@ test('inline media load/cancel buttons never open a save-to-disk download card',
 
 test('desktop layouts keep Telegram composer wrap for an embedded message or link preview', () => {
     const base = read('electron/features/desktop_like_base.js');
-    assert.match(base, /\.Composer:not\(\.with-embedded\):not\(:has\(\.ComposerEmbeddedMessage, \.twd-composer-link-preview\)\) \{\s*flex-wrap: nowrap !important;/);
+    assert.doesNotMatch(base, /flex-wrap: nowrap/);
+    assert.match(base, /\.Composer > \.twd-composer-link-preview\s*\{\s*flex: 0 0 100% !important;/);
+});
+
+test('a rich draft remains editable in the compact composer without automatically opening the full editor', () => {
+    const source = [
+        'function input({isRichOnlyContent:rich,isReadOnly:readOnly,onRichInputExpand:expand},main,expanded,canRender){',
+        'let type=`rich-only-preview`,preview=derived(()=>!(!main||expanded||!rich||canRender&&unsupported(value())),[]),was=ref(rich);',
+        'effect(()=>{let open=main&&!expanded&&rich&&!was.current;was.current=rich,open&&expand?.()},[main,expanded,rich,expand]);',
+        'return {readOnly:preview||readOnly,expand,type}}',
+    ].join('');
+    const input = vm.runInNewContext(`${patchTelegramComposer(source)};input`, {
+        derived: fn => fn(), ref: current => ({ current }), effect: fn => fn(), unsupported: () => false, value: () => ({}),
+    });
+    let expanded = 0;
+    const props = { isRichOnlyContent: true, isReadOnly: false, onRichInputExpand: () => expanded++ };
+    const draft = input(props, true, false, true);
+    assert.equal(draft.readOnly, false);
+    assert.equal(expanded, 0);
+    draft.expand();
+    assert.equal(expanded, 1, 'the explicit expand control remains available');
+    assert.equal(input(props, true, false, false).readOnly, true, 'a chat without an editor still has a preview');
+    assert.equal(input({ ...props, isReadOnly: true }, true, false, true).readOnly, true);
 });
 
 test('composing an edit uses the caption limit and preserves oversized captions for correction', () => {
@@ -1644,7 +1737,11 @@ test('composing an edit uses the caption limit and preserves oversized captions 
         'function setEntities(value){c=value}',
         '({submit,input,setEntities});',
     ].join('');
-    const { submit, input, setEntities } = vm.runInNewContext(patchTelegramComposer(source));
+    const sandbox = {
+        window: {}, document: { addEventListener() {} }, Element: class Element {}, requestAnimationFrame() {},
+    };
+    vm.runInNewContext(`${patchTelegramComposer(source)}\nglobalThis.__twdResult={submit,input,setEntities};`, sandbox);
+    const { submit, input, setEntities } = sandbox.__twdResult;
     const photo = { content: { photo: {} } };
     const link = { content: { webPage: {} } };
     const plain = { content: { text: { text: 'unchanged', entities: [] } } };
@@ -1678,6 +1775,17 @@ test('composing an edit uses the caption limit and preserves oversized captions 
     setEntities([{ type: 'bold' }]);
     submit(draft, plain, valid, ({ text }) => { saved = text; }, () => { draft = ''; });
     assert.equal(saved, 'unchanged', 'formatting-only changes are still submitted');
+});
+
+test('rich composer paste uses browser scroll anchoring rules and current hashed Vite chunks', () => {
+    const { isTelegramComposerAsset } = require('../electron/tg-composer-patch.cjs');
+    const patch = read('electron/tg-composer-patch.cjs');
+    assert.doesNotMatch(patch, /installComposerPasteScrollGuard|scrollTop = top/);
+    assert.equal(isTelegramComposerAsset('https://web.telegram.org/a/assets/new-hash.js'), true);
+    assert.equal(isTelegramComposerAsset('https://web.telegram.org/a/assets/new-hash.css'), false);
+    const base = read('electron/features/desktop_like_base.js');
+    assert.match(base, /#MiddleColumn \.MessageList[\s\S]{0,1000}overflow-anchor: auto !important/);
+    assert.match(base, /#MiddleColumn \.Composer \[contenteditable="true"\],[\s\S]{0,120}overflow-anchor: none !important/);
 });
 
 test('unchanged edit error toast is removed without touching other notifications', () => {
@@ -2343,6 +2451,10 @@ test('forum folder counters refresh when only topic metadata changes', () => {
     ].join('');
     const patched = patchFolderUnread(source);
     assert.notEqual(patched, source);
+    assert.doesNotMatch(patched, /__twdInstallForumUnreadReconciler|__twdOnForumUnreadState/,
+        'folder invalidation must not rewrite parent read state');
+    assert.match(patched, /topicsInfoById\?\./,
+        'topic metadata changes still invalidate the folder snapshot');
     assert.equal(patchFolderUnread(patched), patched, 'do not apply the fix twice');
     const {changed, update} = vm.runInNewContext(patched, { queueMicrotask });
     const messages = {byChatId:{forum:{threadsById:{first:{unreadCount:1}}}}};
@@ -2361,79 +2473,75 @@ test('forum folder counters refresh when only topic metadata changes', () => {
     assert.equal(patchFolderUnread(noSnapshot), noSnapshot, 'unknown bundle shapes are left unchanged');
 });
 
+test('forum actions send a bounded read only after Telegram confirms all topics are read', async () => {
+    const { injectFolderUnread, patchForumReadActions } = require('../electron/tg-folder-unread.cjs');
+    const source = [
+        'W(`markChatMessagesRead`,async(e,t,r)=>{let{id:i}=r;let a=chat,o=read;if(!a)return;',
+        'if(!a.isForum){await D(`markMessageListRead`,{chat:a,threadId:-1}),t.readAllMentions({chatId:i});return}',
+        'let r2=await D(`fetchTopics`,{chat:a});r2.topics.filter(x=>x.readState.unreadCount).forEach(x=>t.markTopicRead({chatId:i,topicId:x.topic.id}));',
+        'o.hasUnreadMark&&t.markChatRead({id:i})});',
+        'W(`loadTopics`,async(e,t,n)=>{let{chatId:r,offset:u}=n,a=chat,l=0,d=0,f=await D(`fetchTopics`,{chat:a,offsetTopicId:u,offsetId:l,offsetDate:d,limit:u?20:500});',
+        'f&&(e=H(),Object.entries(f.draftsById||{}).forEach(([t,n])=>{e=saveDraft(e,t,n)}),B(e))});',
+    ].join('');
+    const response = await injectFolderUnread(new Response(source), 'https://web.telegram.org/a/assets/calls-current.js');
+    const patched = await response.text();
+    assert.equal(patchForumReadActions(patched), patched);
+    const unrelated = await injectFolderUnread(new Response(source), 'https://web.telegram.org/a/assets/index-current.js');
+    assert.equal(await unrelated.text(), source);
 
-test('folder synchronization reconciles only provisional forum counts', async () => {
-    const { createForumUnreadReconciler } = require('../electron/forum-unread-reconcile.cjs');
-    const ids = ['normal', 'loaded', 'empty', 'pending'];
-    const readState = { unreadCount: 35 };
-    const state = {
-        isSynced: false,
-        connectionState: 'connectionStateReady',
-        chats: {
-            listIds: { active: ids },
-            byId: Object.fromEntries(ids.map(id => [id, { isForum: id !== 'normal' }])),
-            topicsInfoById: { loaded: { listedTopicIds: [1] } },
-        },
-        messages: { byChatId: Object.fromEntries(ids.map(id => [id, {
-            threadsById: { '-1': { readState: id === 'empty' ? { unreadCount: 0 } : readState } },
-        }])) },
-    };
-    const calls = [], queued = [];
-    const onState = createForumUnreadReconciler(() => ({
-        getActions: () => ({ loadTopics: args => calls.push(args) }),
-    }), fn => queued.push(fn));
-    onState(state);
-    assert.equal(queued.length, 0);
-    state.isSynced = true;
-    onState(state);
-    onState(state);
-    assert.equal(queued.length, 1, 'one native state update queues a single reconciliation');
-    await queued.shift()();
-    assert.deepEqual(calls, [{ chatId: 'pending' }]);
-    const same = { ...state, chats: { ...state.chats, topicsInfoById: { ...state.chats.topicsInfoById } } };
-    onState(same);
-    await queued.shift()();
-    assert.equal(calls.length, 1, 'refresh of unrelated state does not duplicate a pending request');
-    assert.equal(readState.unreadCount, 35, 'reconciliation never rewrites read state');
-    const complete = { ...same, chats: { ...same.chats, topicsInfoById: { ...same.chats.topicsInfoById,
-        pending: { listedTopicIds: [5], topicsById: { 5: { id: 5 } } },
-    } } };
-    onState(complete);
-    await queued.shift()();
-    assert.equal(calls.length, 1, 'authoritative topics do not need a new request');
+    const read = { unreadCount: 7, lastReadInboxMessageId: 1499, lastReadOutboxMessageId: 1496, lastCountedMessageId: 1506 };
+    const chat = { id: 'forum', isForum: true };
+    const state = { messages: { byChatId: { forum: { threadsById: {
+        '-1': { readState: read, threadInfo: { lastMessageId: 1506 } },
+        1499: { readState: {} },
+    } } } } };
+    const topics = Array.from({ length: 12 }, (_, index) => ({
+        topic: { id: index + 1 }, lastMessageId: index === 1 ? 1506 : 1499,
+        readState: { unreadCount: 0, lastReadInboxMessageId: index === 1 ? 1506 : 1499 },
+    }));
+    const events = [], actions = {};
+    const result = { count: 12, topics };
+    const ui = { markTopicRead: ({ topicId }) => events.push(topicId), readAllMentions() {} };
+    vm.runInNewContext(patched, {
+        W: (name, fn) => { actions[name] = fn; }, chat, read, H: () => state, B() {},
+        D: async (name, args) => name === 'fetchTopics' ? result : events.push({ ...args }),
+    });
+    const load = offset => actions.loadTopics(state, ui, { chatId: chat.id, offset });
+    await load();
+    assert.deepEqual(events.splice(0), [{ chat, threadId: -1, maxId: 1506 }]);
+    assert.equal(read.unreadCount, 7, 'the client waits for Telegram to update the parent state');
+    assert.equal(read.lastReadOutboxMessageId, 1496);
+
+    await load(1);
+    result.count = 13;
+    await load();
+    result.count = 12;
+    read.lastCountedMessageId = 1507;
+    await load();
+    read.lastCountedMessageId = 1506;
+    topics[0].readState.unreadCount = 2;
+    await load();
+    assert.deepEqual(events, [], 'pagination, a new message, or a real unread topic blocks automatic repair');
+    await actions.markChatMessagesRead(state, ui, { id: chat.id });
+    assert.deepEqual(events, [{ chat, threadId: -1 }, 1], 'an explicit read clears history and still marks unread topics');
 });
 
-
-test('a complete forum snapshot survives restart without hiding newer unread state', () => {
-    const { createForumUnreadProof } = require('../electron/forum-unread-proof.cjs');
-    const proof = createForumUnreadProof();
-    const state = {
-        chats: {
-            listIds: { active: ['forum', 'other'] },
-            byId: { forum: { isForum: true } },
-            lastMessageIds: { all: { forum: 42 } },
-            topicsInfoById: { forum: { totalCount: 2, listedTopicIds: [5, 6], topicsById: { 5: {}, 6: {} } } },
-        },
-        messages: { byChatId: { forum: { threadsById: {
-            '-1': { readState: { unreadCount: 35, lastReadInboxMessageId: 24 } },
-            5: { readState: { unreadCount: 0 } },
-            6: { readState: { unreadCount: 2 } },
-        } } } },
-    };
-    const markers = proof.save(state);
-    assert.deepEqual(Object.keys(markers), ['forum']);
-    const restarted = { ...state, chats: { ...state.chats, topicsInfoById: {}, [proof.field]: markers } };
-    assert.deepEqual(proof.read(restarted, 'forum'), { unreadCount: 2, unreadMentionsCount: 0 });
-    assert.equal(proof.save(restarted).forum, markers.forum, 'cache can be rewritten during startup without losing its validation');
-    const dialogOnly = { ...restarted, messages: { byChatId: { forum: { threadsById: {
-        '-1': state.messages.byChatId.forum.threadsById['-1'],
-    } } } } };
-    assert.deepEqual(proof.read(dialogOnly, 'forum'), { unreadCount: 2, unreadMentionsCount: 0 });
-    assert.equal(proof.save(dialogOnly).forum, markers.forum, 'transient dialog refresh preserves the last verified result');
-    const next = { ...restarted, chats: { ...restarted.chats, lastMessageIds: { all: { forum: 43 } } } };
-    assert.equal(proof.read(next, 'forum'), undefined, 'a newer message invalidates cached proof');
-    assert.equal(proof.read({ ...restarted, messages: { byChatId: {} } }, 'forum'), undefined, 'missing thread data does not become zero');
-    state.chats.topicsInfoById.forum.totalCount = 3;
-    assert.equal(proof.save(state).forum, undefined, 'a partial topic list cannot be treated as complete');
-    assert.equal(state.messages.byChatId.forum.threadsById['-1'].readState.unreadCount, 35);
+test('a blocked forum history read does not refresh the dialog as if the server acknowledged it', async () => {
+    const { patchForumReadAcknowledgement } = require('../electron/tg-flowseal-worker.cjs');
+    const source = 'async function read({chat:e,threadId:t,maxId:n=0}){if(kind(e.id)===`channel`&&t===-1)'
+        + 'await rpc(new B.channels.ReadHistory({channel:peer(e.id,e.accessHash),maxId:n}));'
+        + 'else if(t!==-1)await topic(t);t===-1?refresh({chat:e,noLastMessage:!0}):e.isForum?update(t):discussion(t)}';
+    const events = [];
+    let acknowledged = false;
+    const read = vm.runInNewContext(`${patchForumReadAcknowledgement(source)};read`, {
+        rpc: async request => { events.push(request.maxId); return acknowledged; },
+        B: { channels: { ReadHistory: class { constructor(args) { Object.assign(this, args); } } } },
+        kind: () => 'channel', peer: id => id, refresh: async () => { events.push('server dialog'); },
+    });
+    const args = { chat: { id: 'forum', isForum: true }, threadId: -1, maxId: 1506 };
+    await read(args);
+    assert.deepEqual(events.splice(0), [1506]);
+    acknowledged = true;
+    await read(args);
+    assert.deepEqual(events, [1506, 'server dialog']);
 });

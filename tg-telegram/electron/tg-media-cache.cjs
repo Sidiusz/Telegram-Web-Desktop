@@ -1,6 +1,8 @@
 const { transformedJsResponse } = require('./tg-bundle-patch.cjs');
 // Web A moves its media loader between chunks; validate the module marker before patching.
-const MEDIA_CHUNK_RE = /\/assets\/(?:Checkbox|Transition|InputText|animatedAssets)-[^/]+\.js$/i;
+// Web A moves this module between hashed Vite chunks. Identify it by its code marker,
+// not by the chunk name from an older deployment.
+const MEDIA_CHUNK_RE = /\/a\/assets\/[^/]+\.js$/i;
 const MEDIA_MARKER = 'Failed to fetch media';
 
 function escapeRegex(value) {
@@ -54,12 +56,12 @@ globalThis.__twdMediaCacheStats=()=>{let blobEntries=0;for(const v of ${cacheVar
 async function injectTelegramMediaCache(response, urlString) {
     let u;
     try { u = new URL(urlString); } catch (_) { return response; }
-    if (u.hostname !== 'web.telegram.org' || !MEDIA_CHUNK_RE.test(u.pathname)) return response;
-    const source = await response.text();
+    if (u.hostname !== 'web.telegram.org' || !MEDIA_CHUNK_RE.test(u.pathname) || !response.ok) return response;
+    const source = await response.clone().text();
     const patched = patchTelegramMediaCache(source);
     if (patched.patched) console.log('[TWD-MEMORY] Telegram media cache LRU installed');
     else if (source.includes(MEDIA_MARKER)) console.warn('[TWD-MEMORY] Telegram media cache module was not recognized');
-    return transformedJsResponse(response, patched.body);
+    return patched.patched ? transformedJsResponse(response, patched.body) : response;
 }
 
-module.exports = { injectTelegramMediaCache, patchTelegramMediaCache };
+module.exports = { injectTelegramMediaCache, patchTelegramMediaCache, MEDIA_CHUNK_RE };

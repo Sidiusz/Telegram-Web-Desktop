@@ -11,6 +11,10 @@
             align-self: flex-start !important;
             margin-left: 0 !important;
             margin-right: auto !important;
+            /* Composer growth can reflow Telegram's virtualized message content.
+               Keep the visible message as the browser's scroll anchor so a paste
+               preserves the reader's place while the list recalculates its size. */
+            overflow-anchor: auto !important;
         }
         ._tg_right_open #MiddleColumn .MessageList { transform: none !important; }
 
@@ -25,16 +29,48 @@
             width: calc(100% - var(--tgdl-rc, 0px)) !important;
             max-width: calc(100% - var(--tgdl-rc, 0px)) !important;
             box-sizing: border-box !important;
+            min-width: 0 !important;
+            overflow-anchor: none !important;
         }
         ._tg_right_open #MiddleColumn .middle-column-footer { transform: none !important; }
 
-        /* Composer previews need Telegram's native wrapping to occupy a full row. */
-        #MiddleColumn .Composer:not(.with-embedded):not(:has(.ComposerEmbeddedMessage, .twd-composer-link-preview)) {
-            flex-wrap: nowrap !important;
+        /* Keep Web A's composer wrapping; native previews occupy a separate row. */
+        #MiddleColumn .Composer > .twd-composer-link-preview {
+            flex: 0 0 100% !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            min-width: 0 !important;
+            box-sizing: border-box !important;
+            overflow-wrap: anywhere !important;
+            word-break: break-word !important;
+        }
+        #MiddleColumn .Composer .twd-composer-link-preview :is(*,a) {
+            min-width: 0 !important;
+            max-width: 100% !important;
+            overflow-wrap: anywhere !important;
+            word-break: break-word !important;
         }
         #MiddleColumn .Composer { box-sizing: border-box !important; }
         #MiddleColumn .Composer .composer-wrapper { min-width: 0 !important; }
         #MiddleColumn .Composer #editable-message-text { min-width: 0 !important; }
+        #MiddleColumn .Composer [contenteditable="true"],
+        #MiddleColumn .Composer .ProseMirror { overflow-anchor: none !important; }
+
+        /* A single URL without break opportunities must not establish the flex
+           or grid min-content width of a message bubble or its parent column. */
+        #MiddleColumn .Message,
+        #MiddleColumn .Message .message-content-wrapper,
+        #MiddleColumn .Message .message-content,
+        #MiddleColumn .Message .text-content,
+        #MiddleColumn .Message .text-content a,
+        #MiddleColumn .Message .message-text,
+        #MiddleColumn .Message .web-page,
+        #MiddleColumn .Message .web-page-preview {
+            min-width: 0 !important;
+            max-width: 100% !important;
+            overflow-wrap: anywhere !important;
+            word-break: break-word !important;
+        }
 
         #Main.right-column-open #MiddleColumn .MiddleHeader,
         #Main.right-column-open #MiddleColumn .Composer,

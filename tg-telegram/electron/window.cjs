@@ -45,12 +45,13 @@ function startupBackground(theme) {
     return theme === 'light' ? '#ffffff' : '#212121';
 }
 
-const WEB_ASSET_PATCH_REVISION = 'forum-folder-unread-v19';
+const WEB_ASSET_PATCH_REVISION = 'desktop-1.3.12-web-a';
 async function refreshPatchedTelegramAssetCache(ses) {
     const marker = path.join(app.getPath('userData'), '.twd-web-assets-revision');
     try {
         if (fs.readFileSync(marker, 'utf8').trim() === WEB_ASSET_PATCH_REVISION) return false;
     } catch (_) {}
+    await ses.clearCache();
     await ses.clearStorageData({ origin: 'https://web.telegram.org', storages: ['cachestorage'] });
     try { fs.writeFileSync(marker, WEB_ASSET_PATCH_REVISION, 'utf8'); } catch (_) {}
     console.log('[TWD-MEMORY] refreshed Telegram CacheStorage for memory patches');

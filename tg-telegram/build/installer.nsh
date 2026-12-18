@@ -1,3 +1,17 @@
+; Electron uses the same profile lock for the installed and unpacked builds.
+; electron-builder normally checks only $INSTDIR and can miss the process
+; holding that lock. Check the exact app image in this Windows session.
+!macro customCheckAppRunning
+  DetailPrint "$(appClosing)"
+  nsExec::ExecToLog /TIMEOUT=20000 `"$PowerShellPath" -NoLogo -NoProfile -NonInteractive -Command "try { $$session = (Get-Process -Id $$PID).SessionId; $$name = [IO.Path]::GetFileNameWithoutExtension('${APP_EXECUTABLE_FILENAME}'); function Find-Telegram { Get-Process -Name $$name -ErrorAction SilentlyContinue | Where-Object { $$_.SessionId -eq $$session } }; $$running = @(Find-Telegram); if (!$$running.Count) { exit 0 }; $$running | ForEach-Object { [void]$$_.CloseMainWindow() }; Start-Sleep -Milliseconds 1200; Find-Telegram | Stop-Process -Force -ErrorAction SilentlyContinue; for ($$i = 0; $$i -lt 30; $$i++) { if (!(Find-Telegram)) { exit 0 }; Start-Sleep -Milliseconds 200 }; exit 1 } catch { exit 1 }"`
+  Pop $R0
+  ${if} $R0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "$(appCannotBeClosed)" /SD IDOK
+    SetErrorLevel 1
+    Quit
+  ${endIf}
+!macroend
+
 ; Register tg:// as a real Windows URL handler and as a Default Apps candidate.
 ; The app-specific ProgID is important on modern Windows: it lets AppResolver
 ; resolve tg:// even when older Telegram installs left stale association state.
@@ -36,6 +50,9 @@
 
   ; Flush the Shell association cache immediately; no Explorer reboot should be needed.
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x0000, i 0, i 0)'
+
+  ; Launch the executable just installed even if a retained shortcut is stale.
+  StrCpy $launchLink "$appExe"
 !macroend
 
 !macro customUnInstall

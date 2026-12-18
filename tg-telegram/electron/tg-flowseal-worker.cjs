@@ -53,6 +53,32 @@ function patchTelegramHttpFallback(body) {
     return { body: out, patched: count > 0, count };
 }
 
+// Web A passes an AbortSignal to GramJS, but its error dispatcher can still
+// publish a rejection that races with navigation. Stop it before shouldThrow
+// (fetchMessages would otherwise apply the restriction to the whole dialog).
+function patchStaleChannelRestriction(body) {
+    const invoke = /(\b([\w$]+)=[\w$]+\?[\w$]+\.getThreadSignal\([\w$]+\):[\w$]+\.signal\}[^]{0,190}?try\{let [\w$]+=await [\w$]+\.invoke\(([\w$]+),[\w$]+,\2,[\w$]+\);[^]{0,200}?\}catch\(([\w$]+)\)\{if\()([\w$]+)(\)return;(?=if\(\(\4 instanceof))/g;
+    const matches = [...body.matchAll(invoke)];
+    if (matches.length !== 1) return { body, patched: false };
+    const [match, prefix, signal, request, error, ignoreErrors, suffix] = matches[0];
+    // View counters and read metrics are background requests, including for
+    // forwarded/attributed posts whose source can be private independently.
+    const background = `(${error}.errorMessage===\`CHANNEL_PRIVATE\`&&`
+        + `/^messages\\.(?:GetMessagesViews|ReportReadMetrics)$/i.test(${request}.className))`;
+    const guarded = `${prefix}${ignoreErrors}||${signal}?.aborted||${background}${suffix}`;
+    return { body: body.replace(match, () => guarded), patched: true };
+}
+
+function patchForumReadAcknowledgement(body) {
+    const read = /(async function [\w$]+\(\{chat:([\w$]+),threadId:([\w$]+),maxId:[\w$]+=0\}\)\{if\([^{}]+&&\3===-1\))await ([\w$]+)\((new [\w$]+\.channels\.ReadHistory\(\{channel:[\w$]+\(\2\.id,\2\.accessHash\),maxId:[\w$]+\}\))\);/g;
+    const matches = [...body.matchAll(read)];
+    if (matches.length !== 1) return body;
+    // Do not treat a blocked or failed forum read as acknowledged.
+    return body.replace(read, '$1{const twdRead=await $4($5);if($2.isForum&&!twdRead)return}')
+        .replace(/(\b[\w$]+===-1\?)([\w$]+\(\{chat:[\w$]+,noLastMessage:!0\}\))(?=:[\w$]+\.isForum\?)/,
+            '$1await $2');
+}
+
 function workerProxyChannel(urlString) {
     try {
         const u = new URL(urlString);
@@ -75,12 +101,15 @@ async function injectTelegramWorkerProxy(response, urlString) {
     if (!isTaggedTelegramWorker(urlString)) return response;
 
     const source = await response.text();
-    const privacyPatch = patchTelegramPrivacy(source);
+    const restrictionPatch = patchStaleChannelRestriction(source);
+    const privacyPatch = patchTelegramPrivacy(patchForumReadAcknowledgement(restrictionPatch.body));
     const senderPatch = patchTelegramMediaSenders(privacyPatch.body);
     const httpPatch = patchTelegramHttpFallback(senderPatch.body);
     const body = httpPatch.body;
     if (httpPatch.patched) console.log(`[TG-PROXY] HTTP fallback gated by proxy mode (${httpPatch.count} reads)`);
     else if (/_shouldAllowHttpTransport/.test(source)) console.warn('[TG-PROXY] HTTP fallback flag was not found in the MTProto worker');
+    if (restrictionPatch.patched) console.log('[TWD-CHAT] stale history restriction responses guarded');
+    else if (source.includes('getThreadSignal')) console.warn('[TWD-CHAT] stale RPC error guard was not installed');
     if (!senderPatch.patched && /upload\.GetFile/.test(source)) {
         console.warn('[TG-PROXY] media sender hook was not found in the MTProto worker');
     }
@@ -113,4 +142,6 @@ module.exports = {
     patchTelegramPrivacy,
     patchTelegramMediaSenders,
     patchTelegramHttpFallback,
+    patchStaleChannelRestriction,
+    patchForumReadAcknowledgement,
 };

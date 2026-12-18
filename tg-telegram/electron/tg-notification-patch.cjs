@@ -16,7 +16,7 @@ function patchTelegramNotifications(body) {
             iconPatched: source.includes('await __twdNotifyIcon('),
             sinkPatched: source.includes('__twdNotifySink({'),
             gatePatched: source.includes('=__twdNotifyFlags('),
-            runtimeExposed: source.includes('__twdTelegramRuntime='),
+            runtimeExposed: source.includes('__twdTelegramRuntime=') && source.includes('setGlobal:'),
         };
     }
     const at = source.indexOf(`type:\`${NOTIFY_MARKER}\``);
@@ -63,8 +63,13 @@ function patchTelegramNotifications(body) {
     // Minifier-assigned parameter names change between Web A builds; match any identifier.
     const getGlobal = /\{chat:[\w$]+,message:[\w$]+,isReaction:[\w$]+=!1\}\)\{let [\w$]+=([\w$]+)\(\),\{hasWebNotifications/.exec(source);
     const getActions = /else\{let [\w$]+=([\w$]+)\(\),[\w$]+=\{body:[\w$]+,icon:/.exec(source);
-    const runtime = getGlobal && getActions
-        ? `globalThis.__twdTelegramRuntime={getGlobal:()=>${getGlobal[1]}(),getActions:()=>${getActions[1]}()};\n`
+    const setGlobal = /function ([\w$]+)\(([\w$]+),([\w$]+)\)\{typeof \2==`object`&&\2!==[\w$]+&&\([\w$]+=\2,\3\?\.forceSyncOnIOs/.exec(source);
+    // The fallback lock chunk imports setGlobal instead of declaring it. Its
+    // custom-emoji loader reads the same store and commits a merged snapshot.
+    const importedSetter = /await [\w$]+\(`fetchCustomEmoji`,\{documentId:\[[\w$]+\]\}\);[\w$]+&&\(([\w$]+)=([\w$]+)\(\),\1=\{\.\.\.\1,customEmojis:\{\.\.\.\1\.customEmojis,byId:\{\.\.\.\1\.customEmojis\.byId,\.\.\.[\w$]+\([\w$]+,`id`\)\}\}\},([\w$]+)\(\1\)\)/.exec(source);
+    const setter = setGlobal?.[1] || (getGlobal && importedSetter?.[2] === getGlobal[1] ? importedSetter[3] : undefined);
+    const runtime = getGlobal && getActions && setter
+        ? `globalThis.__twdTelegramRuntime={getGlobal:()=>${getGlobal[1]}(),getActions:()=>${getActions[1]}(),setGlobal:(state,options)=>${setter}(state,options)};\n`
         : '';
     const helper = `
 function __twdNotifyFlags(v){return Object.assign({},v,{hasWebNotifications:!0})}

@@ -1,14 +1,15 @@
 'use strict';
-const { BrowserWindow, screen, ipcMain } = require('electron');
+const { BrowserWindow, screen, ipcMain, session } = require('electron');
 
 let _getMainWindow = null;
+let _popupSession = null;
 let _win = null;          // one window per visible stack
 let _ready = false;
-let _pending = [];
+const _pending = [];
 let _idSeq = 0;
 let _deliveryTimer = null;
+let _retryTimer = null;
 let _inFlight = null;
-const _attempts = new Map();
 
 function clearDeliveryTimer() {
     clearTimeout(_deliveryTimer);
@@ -21,16 +22,20 @@ function recoverDelivery(win, reason) {
     clearDeliveryTimer();
     _inFlight = null;
     dropWin(win);
-    // Bound retries when a preload or renderer cannot start at all.
-    _pending = _pending.filter(item => {
-        const attempts = (_attempts.get(item.id) || 0) + 1;
-        if (attempts > 2) { _attempts.delete(item.id); return false; }
-        _attempts.set(item.id, attempts);
-        return true;
-    });
-    if (_pending.length) { ensureWin(); flush(); }
+    discardExpiredCards();
+    if (!_pending.length) return;
+    const item = _pending[0];
+    const delay = RETRY_DELAYS_MS[Math.min(item.attempts++, RETRY_DELAYS_MS.length - 1)];
+    _retryTimer = setTimeout(() => {
+        _retryTimer = null;
+        flush();
+    }, delay);
+    _retryTimer.unref?.();
 }
 
+const POPUP_URL = 'twd-notification://popup/';
+const RETRY_DELAYS_MS = [500, 1500, 4000];
+const MAX_DELIVERY_AGE_MS = 45000;
 const WIDTH = 384;
 const MARGIN = 16;
 const CARD_HEIGHT = 156;
@@ -39,6 +44,11 @@ const MAX_CARDS = 3;
 const MAX_PENDING = 32;
 const STACK_HEIGHT = CARD_HEIGHT * MAX_CARDS + CARD_GAP * (MAX_CARDS - 1);
 const MAX_ICON_DATA_URL = 2 * 1024 * 1024;
+
+function discardExpiredCards() {
+    const cutoff = Date.now() - MAX_DELIVERY_AGE_MS;
+    while (_pending.length && _pending[0].queuedAt < cutoff) _pending.shift();
+}
 
 function clipText(value, max) {
     return String(value == null ? '' : value).trim().slice(0, max);
@@ -57,6 +67,13 @@ function isPopupSender(event) {
 function init(getMainWindow) {
     _getMainWindow = getMainWindow;
 
+    ipcMain.on('notif-ready', (event) => {
+        if (!isPopupSender(event) || _ready) return;
+        clearDeliveryTimer();
+        _ready = true;
+        flush();
+    });
+
     ipcMain.on('notif-presented', (event, { id } = {}) => {
         if (!isPopupSender(event) || _inFlight === null || id !== _inFlight) return;
         const win = _win;
@@ -67,8 +84,7 @@ function init(getMainWindow) {
             } catch (_) { return recoverDelivery(win, 'card window could not be shown'); }
         }
         clearDeliveryTimer();
-        _pending = _pending.filter(item => item.id !== id);
-        _attempts.delete(id);
+        _pending.shift();
         _inFlight = null;
         flush();
     });
@@ -361,6 +377,7 @@ function buildHtml() {
             window.notifBridge.presented(data.id);
         });
     });
+    window.notifBridge.ready();
 </script>
 </body></html>`;
 }
@@ -375,6 +392,19 @@ const READY_TIMEOUT_MS = 10000;
 function dropWin(win) {
     if (_win === win) { _win = null; _ready = false; }
     try { if (win && !win.isDestroyed()) win.destroy(); } catch (e) {}
+}
+
+function getPopupSession() {
+    if (_popupSession) return _popupSession;
+    // Keep local notification documents out of Telegram's HTTP interception
+    // and service-worker session. The only response on this scheme is bundled UI.
+    const popupSession = session.fromPartition('twd-notifications', { cache: false });
+    const html = buildHtml();
+    popupSession.protocol.handle('twd-notification', request => request.url === POPUP_URL
+        ? new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } })
+        : new Response(null, { status: 404 }));
+    _popupSession = popupSession;
+    return _popupSession;
 }
 
 function ensureWin() {
@@ -400,6 +430,7 @@ function ensureWin() {
         roundedCorners: true,
         type: 'notification',
         webPreferences: {
+            session: getPopupSession(),
             preload: require('path').join(__dirname, 'notification-preload.js'),
             contextIsolation: true,
             nodeIntegration: false,
@@ -412,34 +443,29 @@ function ensureWin() {
     try { win.setShape([]); } catch (_) {}
 
     _ready = false;
-    win.webContents.once('did-finish-load', () => {
-        if (_win !== win || win.isDestroyed()) return;
-        clearDeliveryTimer();
-        _ready = true;
-        flush();
-    });
-    win.on('closed', () => {
-        if (_win !== win) return;
-        clearDeliveryTimer();
-        _inFlight = null;
-        _win = null;
-        _ready = false;
-    });
-    // Retry the queued cards in a fresh window if the popup renderer fails.
-    win.webContents.on('render-process-gone', () => recoverDelivery(win, 'renderer exited'));
+    win.on('closed', () => recoverDelivery(win, 'window closed unexpectedly'));
+    win.webContents.on('render-process-gone', (_event, details) =>
+        recoverDelivery(win, `renderer exited (${details.reason})`));
     win.on('unresponsive', () => recoverDelivery(win, 'renderer hung'));
-    win.webContents.on('did-fail-load', () => recoverDelivery(win, 'page failed to load'));
+    win.webContents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
+        if (isMainFrame) recoverDelivery(win, `page failed to load (${code}: ${description})`);
+    });
     _deliveryTimer = setTimeout(() => recoverDelivery(win, 'page load timed out'), READY_TIMEOUT_MS);
     _deliveryTimer.unref?.();
-    win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(buildHtml()))
-        .catch(() => recoverDelivery(win, 'page failed to load'));
+    win.loadURL(POPUP_URL)
+        .catch(error => recoverDelivery(win, `page failed to load (${error.code || 'unknown error'})`));
     return win;
 }
 
 function flush() {
-    if (!_win || _win.isDestroyed() || !_ready || _inFlight !== null || !_pending.length) return;
-    const win = _win;
-    const item = _pending[0];
+    if (_retryTimer !== null || _inFlight !== null) return;
+    discardExpiredCards();
+    if (!_pending.length) return;
+    let win;
+    try { win = ensureWin(); }
+    catch (_) { return recoverDelivery(_win, 'window could not be created'); }
+    if (!_ready) return;
+    const { payload: item } = _pending[0];
     _inFlight = item.id;
     _deliveryTimer = setTimeout(() => recoverDelivery(win, 'card acknowledgement timed out'), READY_TIMEOUT_MS);
     _deliveryTimer.unref?.();
@@ -462,13 +488,11 @@ function queueNotification(data) {
         peerId: /^-?\d+$/.test(peer) ? peer : '',
         duration: Number.isFinite(rawDuration) ? Math.max(2, Math.min(30, rawDuration)) : 6,
     };
-    _pending.push(payload);
+    _pending.push({ payload, queuedAt: Date.now(), attempts: 0 });
     if (_pending.length > MAX_PENDING) {
-        const removed = _pending.splice(_inFlight === null ? 0 : 1, _pending.length - MAX_PENDING);
-        removed.forEach(item => _attempts.delete(item.id));
+        _pending.splice(_inFlight === null ? 0 : 1, _pending.length - MAX_PENDING);
     }
-    ensureWin();
-    if (_ready) flush();
+    flush();
 }
 
 module.exports = { init, queueNotification };

@@ -147,36 +147,52 @@ test('pending file RPC recovers a silent proxy socket even while another downloa
     assert.equal(timers.size, 0, 'failed/cancelled requests release recovery timers');
 });
 
-test('popup retries an unacknowledged notification after a hang and ignores stale acknowledgements', () => {
-    const windows = [], timers = new Set(), ipcMain = new EventEmitter();
+function setupPopupTest() {
+    const windows = [], timers = new Map(), ipcMain = new EventEmitter();
+    const screen = { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) };
+    const popupSession = { protocol: { handle(scheme, handler) { this.scheme = scheme; this.handler = handler; } } };
     class Window extends EventEmitter {
-        constructor() {
-            super(); windows.push(this); this.webContents = new EventEmitter(); this.sent = [];
+        constructor(options) {
+            super(); this.options = options; windows.push(this); this.webContents = new EventEmitter(); this.sent = [];
             this.webContents.send = (channel, item) => this.sent.push(item);
         }
         isDestroyed() { return !!this.dead; }
         destroy() { this.dead = true; this.emit('closed'); }
-        loadURL() { return Promise.resolve(); }
-        isVisible() { return this.visible; }
-        showInactive() { this.visible = true; }
-        setPosition() {} setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {} setShape() {}
+        loadURL(url) { this.url = url; return Promise.resolve(); }
+        isVisible() { return !!this.visible; }
+        showInactive() { this.visible = !this.blockShow; }
+        setShape() { this.shaped = true; }
+        setPosition() {} setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {}
     }
-    const context = { module: { exports: {} }, __dirname, process: { env: {} }, console,
-        require: name => name === 'electron' ? { BrowserWindow: Window, ipcMain,
-            screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) } } : require(name),
-        setTimeout: fn => { timers.add(fn); return fn; }, clearTimeout: fn => timers.delete(fn) };
-    vm.createContext(context);
-    vm.runInContext(read('notification.cjs'), context);
-    const api = context.module.exports;
+    const module = { exports: {} };
+    vm.runInNewContext(read('notification.cjs'), { module, __dirname, process: { env: {} }, console, Response,
+        require: name => name === 'electron' ? { BrowserWindow: Window, ipcMain, screen,
+            session: { fromPartition: () => popupSession } } : require(name),
+        setTimeout: (fn, delay) => { timers.set(fn, delay); return fn; }, clearTimeout: fn => timers.delete(fn) });
+    const api = module.exports;
     api.init(() => null);
+    const tick = expected => {
+        assert.deepEqual([...timers.values()], [expected]);
+        const fn = timers.keys().next().value;
+        timers.delete(fn);
+        fn();
+    };
+    return { windows, timers, ipcMain, popupSession, api, tick };
+}
+
+test('popup retries an unacknowledged notification after a hang and ignores stale acknowledgements', () => {
+    const { windows, timers, ipcMain, api, tick } = setupPopupTest();
     api.queueNotification({ title: 'First', peerId: '1' });
     const first = windows[0];
     first.webContents.emit('did-finish-load');
+    assert.equal(first.sent.length, 0, 'a document load does not mean the preload is ready for cards');
+    ipcMain.emit('notif-ready', { sender: first.webContents });
     const id = first.sent[0].id;
-    [...timers][0]();
+    tick(10000);
+    tick(500);
     const second = windows[1];
     assert.ok(first.dead);
-    second.webContents.emit('did-finish-load');
+    ipcMain.emit('notif-ready', { sender: second.webContents });
     assert.equal(second.sent[0].id, id, 'undelivered notification survives replacement');
     ipcMain.emit('notif-presented', { sender: first.webContents }, { id });
     api.queueNotification({ title: 'Second', peerId: '1' });
@@ -185,8 +201,9 @@ test('popup retries an unacknowledged notification after a hang and ignores stal
     assert.equal(second.sent.length, 2);
     second.emit('unresponsive');
     assert.ok(second.dead, 'BrowserWindow unresponsive event triggers recovery');
+    tick(500);
     const third = windows[2];
-    third.webContents.emit('did-finish-load');
+    ipcMain.emit('notif-ready', { sender: third.webContents });
     ipcMain.emit('notif-presented', { sender: third.webContents }, { id: third.sent[0].id });
     assert.equal(timers.size, 0);
 });
@@ -212,7 +229,8 @@ test('notification health repair does not accumulate permission wrappers over a 
 test('Telegram notify gate survives a reset hasWebNotifications flag in the current Web A build shape', async () => {
     const { patchTelegramNotifications } = require('../electron/tg-notification-patch.cjs');
     // Shape of Web A's lock chunk as shipped: minifier names differ from older builds (isReaction:n).
-    const sample = 'function A(){return globalThis.state}function I(){return globalThis.actions}' +
+    const sample = 'let lu;function A(){return lu||globalThis.state}function I(){return globalThis.actions}' +
+        'function S(e,t){typeof e==`object`&&e!==lu&&(lu=e,t?.forceSyncOnIOs&&(globalThis.state=e))}' +
         'function s(e){return e.settings.byKey}function Rt(){return!0}function Ct(){return!0}function Q(){return!0}' +
         'async function Bt(e){return`data:image/png;base64,AA`}' +
         'async function Ut({chat:e,message:t,isReaction:n=!1}){let r=A(),{hasWebNotifications:i}=s(r);if(!Rt(e,t))return;' +
@@ -247,32 +265,10 @@ test('Telegram notify gate survives a reset hasWebNotifications flag in the curr
 });
 
 test('the next notification gets a fresh popup after idle and a fade-out cannot drop an incoming card', () => {
-    const windows = [], ipcMain = new EventEmitter();
-    const screen = new EventEmitter();
-    screen.getPrimaryDisplay = () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } });
-    class Window extends EventEmitter {
-        constructor() {
-            super(); windows.push(this); this.webContents = new EventEmitter(); this.sent = []; this.visible = false;
-            this.webContents.send = (channel, item) => this.sent.push(item);
-        }
-        isDestroyed() { return !!this.dead; }
-        destroy() { this.dead = true; this.emit('closed'); }
-        loadURL() { return Promise.resolve(); }
-        isVisible() { return this.visible; }
-        showInactive() { this.visible = !this.blockShow; }
-        setPosition() {} setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {} setShape() { this.shaped = true; }
-    }
-    const context = { module: { exports: {} }, __dirname, process: { env: {} }, console, Date,
-        require: name => name === 'electron' ? { BrowserWindow: Window, ipcMain, screen } : require(name),
-        setTimeout: () => ({}), clearTimeout: () => {} };
-    vm.createContext(context);
-    vm.runInContext(read('notification.cjs'), context);
-    const api = context.module.exports;
-    api.init(() => null);
-
+    const { windows, ipcMain, api, tick } = setupPopupTest();
     api.queueNotification({ title: 'First', peerId: '1' });
     const first = windows[0];
-    first.webContents.emit('did-finish-load');
+    ipcMain.emit('notif-ready', { sender: first.webContents });
     assert.equal(first.isVisible(), false, 'the window waits for the card geometry');
     ipcMain.emit('notif-shape', { sender: first.webContents }, { count: 1 });
     assert.equal(first.shaped && first.isVisible(), true);
@@ -288,14 +284,39 @@ test('the next notification gets a fresh popup after idle and a fade-out cannot 
     api.queueNotification({ title: 'Second', peerId: '2' });
     const second = windows[1];
     assert.ok(second && second !== first, 'next notification builds a fresh popup');
-    second.webContents.emit('did-finish-load');
+    ipcMain.emit('notif-ready', { sender: second.webContents });
     assert.equal(second.sent[0].title, 'Second');
     second.blockShow = true;
     ipcMain.emit('notif-presented', { sender: second.webContents }, { id: second.sent[0].id });
     assert.equal(second.dead, true, 'renderer acknowledgement cannot retire a card from a hidden window');
+    tick(500);
     const retry = windows[2];
-    retry.webContents.emit('did-finish-load');
+    ipcMain.emit('notif-ready', { sender: retry.webContents });
     assert.equal(retry.sent[0].id, second.sent[0].id);
+});
+
+test('popup keeps queued notifications when isolated page loads fail repeatedly after idle', async () => {
+    const { windows, api, ipcMain, popupSession, tick } = setupPopupTest();
+    api.queueNotification({ title: 'after idle' });
+    assert.equal(windows[0].options.webPreferences.session, popupSession);
+    assert.equal(popupSession.protocol.scheme, 'twd-notification');
+    const url = windows[0].url;
+    assert.match(await popupSession.protocol.handler({ url }).text(), /notifBridge\.ready\(\)/);
+    assert.equal(popupSession.protocol.handler({ url: url + 'other' }).status, 404);
+    for (const [index, delay] of [500, 1500, 4000].entries()) {
+        const win = windows[index];
+        win.webContents.emit('did-fail-load', {}, -20, 'ERR_BLOCKED_BY_CLIENT', url, true);
+        if (index === 0) api.queueNotification({ title: 'during recovery' });
+        assert.equal(windows.length, index + 1, 'an incoming card cannot bypass retry backoff');
+        tick(delay);
+    }
+    const recovered = windows[3];
+    ipcMain.emit('notif-ready', { sender: windows[0].webContents });
+    assert.equal(recovered.sent.length, 0);
+    ipcMain.emit('notif-ready', { sender: recovered.webContents });
+    assert.deepEqual(recovered.sent.map(item => item.title), ['after idle']);
+    ipcMain.emit('notif-presented', { sender: recovered.webContents }, { id: recovered.sent[0].id });
+    assert.deepEqual(recovered.sent.map(item => item.title), ['after idle', 'during recovery']);
 });
 
 test('unread badges count forum threads and retry an unacknowledged update', async () => {

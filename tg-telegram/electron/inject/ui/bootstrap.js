@@ -187,7 +187,9 @@ waitBody(function installUnreadBadge(){
             var key=chat?.type==='chatTypePrivate'?'users':chat?.type==='chatTypeChannel'?'channels':'groups';
             var mutedUntil=exc[id]?.mutedUntil??defs[key]?.mutedUntil??0;
             if(chat?.isForum){
-                // Topic metadata stores mute overrides. Unread counts live in the topic threads.
+                // The tray aggregates unmuted topic unread counts so topic-level mute overrides
+                // remain effective. This is intentionally separate from the parent dialog badge,
+                // which uses threadsById[-1].readState and must not be overwritten by this sum.
                 var topics=g.chats.topicsInfoById?.[id];
                 var topicIds=topics?.listedTopicIds?.length?topics.listedTopicIds:Object.keys(threads);
                 for(var topicId of topicIds){
@@ -779,7 +781,7 @@ window.__tgOpenAppSettings=function(){ try{ openTwdNative('root'); }catch(e){} }
 // помечаем прочитанными все непрочитанные чаты вне архива.
 window.__tgMarkAllRead=function(){
     try{
-        var pids=[];
+        var pids=new Set();
         document.querySelectorAll('.chat-list .ListItem.Chat').forEach(function(it){
             if(it.className.indexOf('chat-item-archive')>=0)return;
             if(it.querySelector('.icon-muted'))return;
@@ -787,9 +789,18 @@ window.__tgMarkAllRead=function(){
             var n=b?parseInt((b.textContent||'').replace(/[^0-9]/g,''),10):0;
             if(!n)return;
             var a=it.querySelector('.Avatar[data-peer-id]');
-            if(a)pids.push(a.getAttribute('data-peer-id'));
+            if(a)pids.add(a.getAttribute('data-peer-id'));
         });
-        pids.forEach(function(pid,i){
+        // A forum's badge can come from the topics while its own dialog still
+        // needs a read receipt. Use native dialog state even off the visible list.
+        var g=tgRuntime.getGlobal(), now=Math.floor(Date.now()/1000);
+        for(var id of g?.chats.listIds.active||[]){
+            if(!g.chats.byId[id]?.isForum)continue;
+            var mutedUntil=g.chats.notifyExceptionById?.[id]?.mutedUntil??g.settings?.notifyDefaults?.groups?.mutedUntil??0;
+            var read=g.messages.byChatId[id]?.threadsById[-1]?.readState;
+            if(mutedUntil<=now&&(read?.unreadCount||read?.hasUnreadMark))pids.add(id);
+        }
+        Array.from(pids).forEach(function(pid,i){
             setTimeout(function(){ if(window.__tgNotif&&window.__tgNotif.markRead)window.__tgNotif.markRead(pid); }, i*450);
         });
     }catch(e){}

@@ -53,9 +53,6 @@ function patchComposer(source) {
         const premiumOverflow = new RegExp(`(${richOnly}=!!\\([\\w$]+&&\\(![\\w$]+\\|\\|${escapeRegex(premium)}&&[\\w$]+)(\\)\\))`);
         body = body.replace(premiumOverflow, `$1&&!${isCaption}$2`);
     }
-    body = body.replace(/(className:[\w$]+\()([\w$]+)\.root,(![\w$]+&&\2\.interactive\),ref:[\w$]+,children:[\w$]+\(`div`,\{className:\2\.inner,children:\[[\w$]+\(`div`,\{className:\2\.leftIcon)/,
-        '$1$2.root,`twd-composer-link-preview`,$3');
-
     const richEditor = /\{createRichEditor:[\w$]+,isRichEditorEmpty:[\w$]+\}=[\w$]+;[^;]*;let ([\w$]+)=[\w$]+\(\{element:[^,]+,[^{}]*?\bcontent:([\w$]+)\([^,]+,[^{}]*?\bonUpdate:([\w$]+)=>\{let (?:[\w$]+=\3\.getJSON\(\),)?([\w$]+)=(?:([\w$]+)\(\3\.getJSON\(\)\)|([\w$]+)\([\w$]+,[\w$]+\.current\))/.exec(source);
     if (!richEditor) return body;
     const stateStart = source.lastIndexOf('?.getRichEditorCanUndo(', richEditor.index);
@@ -79,7 +76,7 @@ function patchComposer(source) {
     // Use Telegram's latest-callback hook to read account and edit mode during paste.
     body = body.replace(callback[0], `let twdUseRegularPaste=${callback[1]}(()=>twdRegularPaste()),${callback[0].slice(4)}`);
     body = body.replace(end[0], `${end[0]}${configureComposerClipboard.name}(${editor},twdUseRegularPaste,${legacyFromEditor || fromEditor},${converter[1]},${fromFormatted[1]},${toEditor});`);
-    return `${body}\n${configureComposerClipboard.toString()}\n`;
+    return `${body}\n${configureComposerClipboard.toString()}`;
 }
 
 function escapeRegex(identifier) {
@@ -93,19 +90,63 @@ function patchMarkdownPaste(source) {
             (_, editor, markdown) => `(${editor}.view.props.twdNormalizePaste?${editor}.commands.insertContent(${editor}.view.props.twdNormalizePaste(${editor}.markdown.parse(${markdown}))):${editor}.commands.insertContent(${markdown},{contentType:\`markdown\`}))`);
 }
 
+function patchCompactRichEditor(source) {
+    const props = /isRichOnlyContent:([\w$]+),[^{}]{0,100}?onRichInputExpand:([\w$]+)/.exec(source);
+    if (!props || !source.includes('`rich-only-preview`')) return source;
+    const [, richProp, expandProp] = props;
+    const rich = escapeRegex(richProp);
+    const expand = escapeRegex(expandProp);
+    const effect = new RegExp(`,([\\w$]+)=[\\w$]+\\(${rich}\\);[\\w$]+\\(\\(\\)=>\\{let ([\\w$]+)=([\\w$]+)&&!([\\w$]+)&&${rich}&&!\\1\\.current;\\1\\.current=${rich},\\2&&${expand}\\?\\.\\(\\)\\},\\[\\3,\\4,${rich},${expand}\\]\\);`);
+    const match = effect.exec(source);
+    if (!match) return source;
+    const main = escapeRegex(match[3]);
+    const expanded = escapeRegex(match[4]);
+
+    // A pasted rich block remains in the editable, height-limited composer.
+    // Keep Web A's read-only preview for chats where an editor cannot render.
+    const live = new RegExp(`!\\(!${main}\\|\\|${expanded}\\|\\|!${rich}\\|\\|([\\w$]+)&&[\\w$]+\\([\\w$]+\\(\\)\\)\\)`);
+    const pinned = new RegExp(`(([\\w$]+)=([\\w$]+)&&!!\\([\\w$]+&&[\\w$]+\\([\\w$]+\\)\\),[\\w$]+=!!\\(${main}&&!${expanded}&&${rich}&&!)\\2\\)`);
+    let body = source.replace(live, (_, canRender) => `!(!${match[3]}||${match[4]}||!${richProp}||${canRender})`);
+    if (body === source) {
+        body = source.replace(pinned, '$1$3)');
+    }
+    return body === source ? source : body.replace(effect, ';');
+}
+
 function patchTelegramComposer(source) {
-    if (source.includes('RemoveRichFormattingTitle') && source.includes('ComposerEmbeddedMessage')) return patchComposer(source);
+    if (source.includes('RemoveRichFormattingTitle') && source.includes('ComposerEmbeddedMessage')) {
+        const body = patchComposer(source);
+        if (body.includes('twd-composer-link-preview') || !body.includes('`AccLinkRemovePreview`')) return body;
+        return body.replace(/(className:[\w$]+\(([\w$]+)\.root),(![\w$]+&&\2\.interactive\),ref:[\w$]+,children:[\w$]+\(`div`,\{className:\2\.inner,children:\[[\w$]+\(`div`,\{className:\2\.leftIcon)/,
+            '$1,`twd-composer-link-preview`,$3');
+    }
+    source = patchCompactRichEditor(source);
     if (source.includes('richEditorBotApiHtml')) return patchMarkdownPaste(source);
     return source;
 }
 
+function isTelegramComposerAsset(urlString) {
+    try {
+        const url = new URL(urlString);
+        return url.hostname === 'web.telegram.org' && /^\/a\/assets\/[^/]+\.js$/i.test(url.pathname);
+    } catch (_) { return false; }
+}
+
 async function injectTelegramComposer(response, urlString) {
-    const url = new URL(urlString);
-    if (url.hostname !== 'web.telegram.org' || !/^\/a\/assets\/(?:useConnectionStatus|editor|messageCopy)-[^/]+\.js$/i.test(url.pathname)) return response;
+    if (!isTelegramComposerAsset(urlString)) return response;
     if (!response.ok) return response;
     const source = await response.clone().text();
     const body = patchTelegramComposer(source);
-    return body === source ? response : transformedJsResponse(response, body);
+    if (body !== source) {
+        const features = [body.includes('twd-composer-link-preview') && 'link-preview',
+            (body.includes('twdNormalizePaste') || body.includes('configureComposerClipboard')) && 'rich-paste',
+            source.includes('`rich-only-preview`') && 'compact-editor',
+            source.includes('RemoveRichFormattingTitle') && 'edit-limits',
+            source.includes('richEditorBotApiHtml') && 'markdown-paste'].filter(Boolean);
+        console.log(`[TWD-COMPOSER] installed ${features.join(', ')}`);
+        return transformedJsResponse(response, `${body}\n;try{globalThis.__twdComposerPatchRevision='composer-v2'}catch{}`);
+    }
+    return response;
 }
 
-module.exports = { injectTelegramComposer, patchTelegramComposer };
+module.exports = { injectTelegramComposer, patchTelegramComposer, isTelegramComposerAsset };
