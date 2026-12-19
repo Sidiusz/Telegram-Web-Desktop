@@ -94,8 +94,6 @@ async function telegramTarget(port) {
   fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({
     proxy_mode: 'always', popup_notifications: true, notif_sound: false,
     minimize_to_tray: true, proxy_web_fallback: true, save_path: smokeDownloads,
-    // TWD_SMOKE_FALLBACK=1 exercises the pinned Web A build used after a direct-load failure.
-    proxy_web_fallback_latched: process.env.TWD_SMOKE_FALLBACK === '1',
   }));
   const port = await freePort();
   const electron = require('electron');
@@ -247,6 +245,50 @@ async function telegramTarget(port) {
     assert.ok(longMessageUrl.bubbleScroll <= longMessageUrl.bubble + 1, `message bubble stays within its column: ${JSON.stringify(longMessageUrl)}`);
     assert.ok(longMessageUrl.textScroll <= longMessageUrl.text + 1, `message text wraps an unbroken URL: ${JSON.stringify(longMessageUrl)}`);
     assert.equal(longMessageUrl.break, 'anywhere');
+
+    const wideLayoutSource = fs.readFileSync(path.join(root, 'electron', 'features', 'desktop_like_wide.js'), 'utf8');
+    const mediaCaptions = await cdp.eval(`(()=>{
+      const host=document.querySelector('#twd-smoke-chat #MiddleColumn'),standard=document.getElementById('twd-feature-desktop-standard');
+      const legacy=document.createElement('style');
+      // The pinned Web A build excludes captions from intrinsic sizing with this width pair.
+      legacy.textContent='#smoke-adaptive-caption.legacy .has-adaptive-width > .content-inner > .text-content {width:0;min-width:100%}';
+      document.head.appendChild(legacy);
+      const list=document.createElement('div');list.id='smoke-adaptive-caption';list.className='MessageList';
+      list.innerHTML='<div class="messages-container"><div class="Message"><div class="message-content-wrapper">'
+        +'<div class="message-content media has-footer has-adaptive-width" style="width:480px"><div class="content-inner">'
+        +'<div class="media-inner" style="height:120px"></div><div class="text-content">A caption on a video with a very long <a>https://example.com/'
+        +'segment'.repeat(90)+'</a></div></div></div></div></div></div>';
+      host.appendChild(list);
+      try{
+        const inner=list.querySelector('.content-inner'),caption=list.querySelector('.text-content');
+        function measure(){
+          const result={};
+          for(const legacyMode of [false,true]){
+            list.classList.toggle('legacy',legacyMode);
+            const width=caption.getBoundingClientRect().width,innerWidth=inner.getBoundingClientRect().width;
+            result[legacyMode?'legacy':'current']={width,innerWidth,scrollWidth:caption.scrollWidth,clientWidth:caption.clientWidth};
+          }
+          return result;
+        }
+        const left=measure();
+        standard.sheet.disabled=true;
+        (0,eval)(${JSON.stringify(wideLayoutSource)});
+        return {left,wide:measure()};
+      }finally{
+        document.getElementById('twd-feature-desktop-wide')?.remove();
+        standard.sheet.disabled=false;
+        list.remove();
+        legacy.remove();
+      }
+    })()`);
+    for (const [layout, versions] of Object.entries(mediaCaptions)) {
+      for (const [version, caption] of Object.entries(versions)) {
+        assert.ok(caption.innerWidth > 200 && Math.abs(caption.width - caption.innerWidth) <= 1,
+          `${layout}/${version}: the caption must use the media width: ${JSON.stringify(caption)}`);
+        assert.ok(caption.scrollWidth <= caption.clientWidth + 1,
+          `${layout}/${version}: a long caption link must fit the caption: ${JSON.stringify(caption)}`);
+      }
+    }
 
     const pasteLayout = await cdp.eval(`(async()=>{
       const host=document.createElement('div');host.id='twd-smoke-paste';

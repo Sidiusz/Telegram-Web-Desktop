@@ -56,18 +56,22 @@
         #MiddleColumn .Composer [contenteditable="true"],
         #MiddleColumn .Composer .ProseMirror { overflow-anchor: none !important; }
 
-        /* A single URL without break opportunities must not establish the flex
-           or grid min-content width of a message bubble or its parent column. */
+        /* Let the bubble and its containers shrink within the chat column. */
         #MiddleColumn .Message,
         #MiddleColumn .Message .message-content-wrapper,
         #MiddleColumn .Message .message-content,
-        #MiddleColumn .Message .text-content,
-        #MiddleColumn .Message .text-content a,
         #MiddleColumn .Message .message-text,
         #MiddleColumn .Message .web-page,
         #MiddleColumn .Message .web-page-preview {
             min-width: 0 !important;
             max-width: 100% !important;
+        }
+
+        /* Wrap long URLs while leaving the caption's native width intact.
+           Older Web A sizes adaptive media captions with width:0 and min-width:100%. */
+        #MiddleColumn .Message,
+        #MiddleColumn .Message :is(.message-content-wrapper, .message-content, .text-content,
+            .text-content a, .message-text, .web-page, .web-page-preview) {
             overflow-wrap: anywhere !important;
             word-break: break-word !important;
         }

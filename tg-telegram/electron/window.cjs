@@ -2,6 +2,7 @@
 const { BrowserWindow, session, app, net, Menu, MenuItem, screen, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const { getScripts } = require('./scripts.cjs');
 const { loadAddonScripts } = require('./addons.cjs');
@@ -45,7 +46,7 @@ function startupBackground(theme) {
     return theme === 'light' ? '#ffffff' : '#212121';
 }
 
-const WEB_ASSET_PATCH_REVISION = 'desktop-1.3.12-web-a';
+const WEB_ASSET_PATCH_REVISION = 'desktop-1.3.13-web-a';
 async function refreshPatchedTelegramAssetCache(ses) {
     const marker = path.join(app.getPath('userData'), '.twd-web-assets-revision');
     try {
@@ -80,6 +81,82 @@ function getWindow() {
     try { return mainWindow.isDestroyed() ? null : mainWindow; } catch (_) { return null; }
 }
 
+const WEB_A_ENTRY_TIMEOUT_MS = 8000;
+const WEB_A_ASSET_TIMEOUT_MS = 12000;
+const WEB_A_RETRY_DELAY_MS = 350;
+
+function freshWebAEntryUrl() {
+    // Web A's service worker can return the previous document from CacheStorage
+    // while the network is still loading. Give source changes a fresh cache key.
+    return `${TG_URL}?__twd_web_entry=${Date.now()}`;
+}
+
+function createTelegramAssetLoader(scheduleFallbackReload, forceFallback = false) {
+    let mode = forceFallback ? 'fallback' : 'direct';
+    return async function fetchTelegramAsset(request, url) {
+        const { pathname } = new URL(url);
+        const entry = pathname === '/a' || pathname === '/a/';
+        if (mode === 'switching') {
+            // Only the replacement document may start loading assets from the pinned build.
+            if (!entry) throw new Error('Switching Web A build');
+            mode = 'fallback';
+        }
+        if (mode === 'fallback') return fetchTelegramWebAFallback(url);
+
+        const directOptions = { bypassCustomProtocolHandlers: true };
+        if (request.method !== 'GET' || (!entry && !/\.(?:m?js|css|wasm)$/i.test(pathname))) {
+            return net.fetch(request, directOptions);
+        }
+
+        const timeout = AbortSignal.timeout(entry ? WEB_A_ENTRY_TIMEOUT_MS : WEB_A_ASSET_TIMEOUT_MS);
+        directOptions.signal = AbortSignal.any([request.signal, timeout]);
+        if (entry) directOptions.cache = 'no-cache';
+        let failure;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                const response = await net.fetch(request, attempt === 0 ? directOptions : { ...directOptions, cache: 'reload' });
+                if (mode !== 'direct' || request.signal.aborted) {
+                    void response.body?.cancel().catch(() => {});
+                    request.signal.throwIfAborted();
+                    throw new Error('Switching Web A build');
+                }
+                const invalidEntry = entry && response.ok && !(response.headers.get('content-type') || '').includes('text/html');
+                if (response.status < 500 && response.status !== 403 && response.status !== 451 && !invalidEntry) {
+                    if (entry && response.ok && clearWebFallbackLatch()) {
+                        console.log('[TG-PROXY] Web A loaded directly again');
+                    }
+                    return response;
+                }
+                void response.body?.cancel().catch(() => {});
+                throw new Error(invalidEntry ? 'Unexpected content type for Web A' : `HTTP ${response.status}`);
+            } catch (error) {
+                if (mode !== 'direct' || request.signal.aborted) throw error;
+                if (!timeout.aborted && (error?.code === 'ERR_ABORTED' || error?.message === 'net::ERR_ABORTED')) throw error;
+                const reason = timeout.aborted ? 'Timed out' : String(error?.message || error)
+                    .replace(/https?:\/\/\S+/gi, '[URL]').replace(/\s+/g, ' ').slice(0, 200);
+                console.warn(`[TG-PROXY] Web A direct request failed (${pathname}, attempt ${attempt + 1}): ${reason}`);
+                failure = { error, reason };
+                // A disconnected machine says nothing about whether Telegram is reachable.
+                if (!net.isOnline()) throw error;
+                if (attempt > 0 || timeout.aborted) break;
+                await delay(WEB_A_RETRY_DELAY_MS, undefined, { signal: directOptions.signal }).catch(() => {});
+                if (mode !== 'direct' || request.signal.aborted || !net.isOnline()) throw error;
+                if (timeout.aborted) break;
+            }
+        }
+
+        noteTelegramLoadFailure(failure.reason);
+        if (!isWebFallbackEnabled()) throw failure.error;
+        if (entry) {
+            mode = 'fallback';
+            return fetchTelegramWebAFallback(url);
+        }
+        mode = 'switching';
+        scheduleFallbackReload();
+        throw failure.error;
+    };
+}
+
 function createWindow(state, onTelegramLink, options = {}) {
     const startHidden = options.startHidden === true;
     const mobileReference = process.env.TWD_MOBILE_REFERENCE === '1';
@@ -87,22 +164,9 @@ function createWindow(state, onTelegramLink, options = {}) {
     const mobileReferenceHeight = Math.max(568, Number.parseInt(process.env.TWD_REFERENCE_HEIGHT || '915', 10) || 915);
     const initialSettings = loadSettings();
     installFlowsealWsRoute(session.defaultSession, initialSettings);
-    let webAMode = initialSettings.proxy_web_fallback !== false && initialSettings.proxy_web_fallback_latched === true
-        ? 'fallback' : 'auto';
-    if (webAMode === 'fallback') {
-        console.log('[TG-PROXY] Web A fallback pre-armed from previous direct failure');
-        // A single past failure must not pin the old build forever: re-test the direct route
-        // in the background and let the next launch use it again when it works.
-        setTimeout(async () => {
-            try {
-                const r = await net.fetch(TG_URL, { bypassCustomProtocolHandlers: true, signal: AbortSignal.timeout(10000) });
-                if (r.ok && (r.headers.get('content-type') || '').includes('text/html') && clearWebFallbackLatch()) {
-                    console.log('[TG-PROXY] direct Web A reachable again; next launch will use it');
-                }
-            } catch (_) {}
-        }, 15000).unref?.();
-    }
     let fallbackReloadScheduled = false;
+    const fetchTelegramAsset = createTelegramAssetLoader(scheduleFallbackReload,
+        process.env.TWD_SMOKE_HIDDEN === '1' && process.env.TWD_SMOKE_FALLBACK === '1');
     function isWebAUrl(url, protocol) {
         try {
             const u = new URL(url);
@@ -110,47 +174,14 @@ function createWindow(state, onTelegramLink, options = {}) {
                 (u.pathname === '/a' || u.pathname.startsWith('/a/'));
         } catch (_) { return false; }
     }
-    function isWebAEntry(url) {
-        try {
-            const u = new URL(url);
-            return u.hostname === 'web.telegram.org' && (u.pathname === '/a' || u.pathname === '/a/');
-        } catch (_) { return false; }
-    }
     function scheduleFallbackReload() {
         if (fallbackReloadScheduled || !mainWindow || mainWindow.isDestroyed()) return;
         fallbackReloadScheduled = true;
         setTimeout(() => {
             fallbackReloadScheduled = false;
-            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(TG_URL).catch(() => {});
+            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(freshWebAEntryUrl()).catch(() => {});
         }, 50);
     }
-    const WEB_A_ENTRY_TIMEOUT_MS = 8000;
-    async function fetchTelegramAsset(request, url) {
-        if (webAMode === 'fallback') return fetchTelegramWebAFallback(url);
-        const entry = isWebAEntry(url);
-        const timeoutSignal = entry ? AbortSignal.timeout(WEB_A_ENTRY_TIMEOUT_MS) : null;
-        try {
-            const response = await net.fetch(request, {
-                bypassCustomProtocolHandlers: true,
-                ...(timeoutSignal ? { signal: timeoutSignal } : {}),
-            });
-            if (entry && webAMode === 'auto') webAMode = 'direct';
-            return response;
-        } catch (e) {
-            // Being offline (boot before Wi-Fi, sleep/wake) says nothing about web.telegram.org being blocked.
-            if (!net.isOnline()) throw e;
-            noteTelegramLoadFailure(e && e.message ? e.message : e);
-            if (!isWebFallbackEnabled()) throw e;
-            webAMode = 'fallback';
-            // If the entry document itself failed/timed out, serve the pinned build
-            // directly in this same navigation. For a later asset failure, restart the
-            // shell once so the whole page comes from one consistent source.
-            if (entry) return fetchTelegramWebAFallback(url);
-            scheduleFallbackReload();
-            throw e;
-        }
-    }
-
     const ALLOWED_PERMS = new Set([
         'notifications', 'media', 'mediaKeySystem',
         'clipboard-read', 'clipboard-sanitized-write',
@@ -686,7 +717,8 @@ function createWindow(state, onTelegramLink, options = {}) {
     refreshPatchedTelegramAssetCache(session.defaultSession)
         .catch((e) => console.warn('[TWD-MEMORY] CacheStorage refresh failed:', e && e.message ? e.message : e))
         .finally(() => {
-            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(TG_URL).catch(() => {});
+            const url = initialSettings.proxy_web_fallback_latched === true ? freshWebAEntryUrl() : TG_URL;
+            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(url).catch(() => {});
         });
     return mainWindow;
 }

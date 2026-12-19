@@ -102,9 +102,9 @@ test('navigation and renderer-crash recovery guards remain installed', () => {
     assert.match(src, /function isWebAUrl\(url, protocol\)/);
     assert.match(src, /u\.hostname === 'web\.telegram\.org'[\s\S]{0,120}u\.pathname === '\/a' \|\| u\.pathname\.startsWith\('\/a\/'\)/);
     assert.doesNotMatch(src, /url\.startsWith\('https:\/\/web\.telegram\.org\/a'\)/);
-    assert.match(src, /AbortSignal\.timeout\(WEB_A_ENTRY_TIMEOUT_MS\)/);
+    assert.match(src, /AbortSignal\.timeout\(entry \? WEB_A_ENTRY_TIMEOUT_MS : WEB_A_ASSET_TIMEOUT_MS\)/);
     assert.doesNotMatch(src, /new AbortController\(\)/);
-    assert.match(src, /if \(entry\) return fetchTelegramWebAFallback\(url\)/);
+    assert.match(src, /if \(entry\) \{\s*mode = 'fallback';\s*return fetchTelegramWebAFallback\(url\)/);
     assert.match(src, /webContents\.on\('did-stop-loading', repaintWindowSurface\)/);
     assert.match(src, /mainWindow\.on\('show'.*repaintWindowSurface/s);
     assert.match(src, /mainWindow\.on\('restore'.*repaintWindowSurface/s);
@@ -1597,7 +1597,7 @@ test('Telegram media cache patch evicts only unreferenced blob URLs and keeps di
 
     const win = read('electron/window.cjs');
     assert.match(win, /injectTelegramMediaCache/);
-    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'desktop-1\.3\.12-web-a'/);
+    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'desktop-1\.3\.13-web-a'/);
     assert.match(win, /await ses\.clearCache\(\)/, 'a patch revision invalidates ordinary HTTP cache entries too');
     assert.match(win, /clearStorageData\(\{ origin: 'https:\/\/web\.telegram\.org', storages: \['cachestorage'\] \}\)/);
     assert.doesNotMatch(win, /storages: \[[^\]]*(?:cookies|indexdb|localstorage)/);
@@ -1865,14 +1865,85 @@ test('message history never removes Telegram-owned nodes, stays under a storage 
     assert.match(historyScript, /"savePublic":true/);
 });
 
-test('Web A fallback latch recovers and offline failures never latch it', () => {
+test('Web A retries direct loads before falling back and logs the error without URL parameters', async () => {
     const win = read('electron/window.cjs');
     const route = read('electron/tg-flowseal-route.cjs');
-    assert.match(win, /if \(!net\.isOnline\(\)\) throw e;\s*noteTelegramLoadFailure/);
-    assert.match(win, /clearWebFallbackLatch\(\)\) \{\s*console\.log\('\[TG-PROXY\] direct Web A reachable again/);
     assert.match(win, /webContents\.on\('did-fail-load', \(_event, code, description, _url, isMainFrame\) => \{/);
     assert.match(win, /code === -3/);
+    assert.match(win, /proxy_web_fallback_latched === true \? freshWebAEntryUrl\(\) : TG_URL/);
+    assert.match(win, /mainWindow\.loadURL\(freshWebAEntryUrl\(\)\)/);
     assert.match(route, /function clearWebFallbackLatch\(\) \{[\s\S]{0,160}saveSettings\(\{ proxy_web_fallback_latched: false \}\)/);
+    const loaderCode = win.slice(win.indexOf('const WEB_A_ENTRY_TIMEOUT_MS'), win.indexOf('\nfunction createWindow('));
+    const mainUrl = 'https://web.telegram.org/a/?test=private-value';
+    const requests = [], logs = [], errors = [], fallback = [];
+    const html = text => new Response(text, { headers: { 'content-type': 'text/html' } });
+    const reset = () => { requests.length = 0; logs.length = 0; errors.length = 0; fallback.length = 0; };
+    let online = true;
+    let cleared = 0;
+    let reloads = 0;
+    let serve;
+    const createLoader = vm.runInNewContext(`${loaderCode}; createTelegramAssetLoader;`, {
+        URL, AbortSignal, delay: async () => {},
+        console: { warn: line => logs.push(line), log() {} },
+        net: {
+            isOnline: () => online,
+            fetch: async (request, options) => { requests.push({ request, options }); return serve(request); },
+        },
+        noteTelegramLoadFailure: reason => errors.push(reason),
+        isWebFallbackEnabled: () => true,
+        clearWebFallbackLatch: () => { cleared++; return true; },
+        fetchTelegramWebAFallback: async url => { fallback.push(url); return html('pinned Web A'); },
+    });
+    const openLoader = () => createLoader(() => { reloads++; });
+    const get = (loader, url = mainUrl, options) => loader(new Request(url, options), url);
+    const networkError = () => new Error(`net::ERR_CONNECTION_RESET loading ${mainUrl}`);
+
+    serve = () => { if (requests.length === 1) throw networkError(); return html('current Web A'); };
+    assert.equal(await (await get(openLoader())).text(), 'current Web A');
+    assert.deepEqual(requests.map(({ options }) => options.cache), ['no-cache', 'reload']);
+    assert.equal(cleared, 1, 'a successful direct entry clears a previous fallback latch');
+    assert.equal(fallback.length, 0);
+    assert.equal(errors.length, 0);
+    assert.match(logs[0], /ERR_CONNECTION_RESET/);
+    assert.doesNotMatch(logs[0], /private-value/);
+
+    reset();
+    serve = () => { throw networkError(); };
+    assert.equal(await (await get(openLoader())).text(), 'pinned Web A');
+    assert.equal(requests.length, 2);
+    assert.match(errors[0], /ERR_CONNECTION_RESET/);
+    assert.equal(fallback.length, 1);
+
+    reset();
+    online = false;
+    await assert.rejects(() => get(openLoader()), /ERR_CONNECTION_RESET/);
+    assert.equal(requests.length, 1);
+    assert.equal(errors.length, 0, 'offline errors do not latch fallback');
+    online = true;
+
+    reset();
+    const controller = new AbortController();
+    serve = () => { controller.abort(); throw new Error('cancelled navigation'); };
+    await assert.rejects(() => get(openLoader(), mainUrl, { signal: controller.signal }), /cancelled navigation/);
+    assert.equal(errors.length + fallback.length + logs.length, 0);
+
+    serve = () => { throw new Error('net::ERR_ABORTED'); };
+    await assert.rejects(() => get(openLoader()), /ERR_ABORTED/);
+    assert.equal(errors.length + fallback.length + logs.length, 0);
+
+    reset();
+    serve = () => { throw networkError(); };
+    const loader = openLoader();
+    await assert.rejects(() => get(loader, 'https://web.telegram.org/a/assets/avatar.png'), /ERR_CONNECTION_RESET/);
+    assert.equal(reloads, 0, 'optional media failures do not replace the chat');
+    assert.equal(errors.length, 0);
+    serve = () => new Response(null, { status: 502 });
+    await assert.rejects(() => get(loader, 'https://web.telegram.org/a/assets/main.js'), /HTTP 502/);
+    assert.equal(reloads, 1);
+    await assert.rejects(() => get(loader, 'https://web.telegram.org/a/assets/later.js'), /Switching Web A build/);
+    assert.equal(fallback.length, 0, 'the direct document cannot receive a pinned asset');
+    assert.equal(await (await get(loader)).text(), 'pinned Web A');
+    assert.equal(await (await get(loader, 'https://web.telegram.org/a/assets/pinned.js')).text(), 'pinned Web A');
 });
 
 test('settings saves keep main-owned state and do not re-arm update prompts', () => {
