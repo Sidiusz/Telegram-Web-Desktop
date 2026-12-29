@@ -35,6 +35,9 @@ function repairLegacyUtf8Mojibake(value) {
 const DEFAULTS = {
     save_path: null,
     minimize_to_tray: true,
+    fps_active: 90,
+    fps_inactive: 30,
+    fps_background: 1,
     popup_notifications: true,
 
     notif_sound: true,
@@ -174,6 +177,9 @@ const INVALID = Symbol('invalid-setting');
 
 function normalizeSetting(k, v) {
     if (BOOL_KEYS.has(k)) return typeof v === 'boolean' ? v : INVALID;
+    if (k === 'fps_active' || k === 'fps_inactive' || k === 'fps_background') {
+        return Number.isInteger(v) && v >= 1 && v <= 360 ? v : INVALID;
+    }
     if (k === 'notif_duration') {
         const n = Number(v); return Number.isFinite(n) ? Math.max(2, Math.min(30, Math.round(n))) : INVALID;
     }

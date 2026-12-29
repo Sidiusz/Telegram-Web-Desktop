@@ -1,5 +1,4 @@
 'use strict';
-const { transformedJsResponse } = require('./tg-bundle-patch.cjs');
 
 function configureComposerClipboard(editor, useRegularFormatting, fromEditor, toFormatted, fromFormatted, toEditor) {
     const { view, schema } = editor;
@@ -125,28 +124,4 @@ function patchTelegramComposer(source) {
     return source;
 }
 
-function isTelegramComposerAsset(urlString) {
-    try {
-        const url = new URL(urlString);
-        return url.hostname === 'web.telegram.org' && /^\/a\/assets\/[^/]+\.js$/i.test(url.pathname);
-    } catch (_) { return false; }
-}
-
-async function injectTelegramComposer(response, urlString) {
-    if (!isTelegramComposerAsset(urlString)) return response;
-    if (!response.ok) return response;
-    const source = await response.clone().text();
-    const body = patchTelegramComposer(source);
-    if (body !== source) {
-        const features = [body.includes('twd-composer-link-preview') && 'link-preview',
-            (body.includes('twdNormalizePaste') || body.includes('configureComposerClipboard')) && 'rich-paste',
-            source.includes('`rich-only-preview`') && 'compact-editor',
-            source.includes('RemoveRichFormattingTitle') && 'edit-limits',
-            source.includes('richEditorBotApiHtml') && 'markdown-paste'].filter(Boolean);
-        console.log(`[TWD-COMPOSER] installed ${features.join(', ')}`);
-        return transformedJsResponse(response, `${body}\n;try{globalThis.__twdComposerPatchRevision='composer-v2'}catch{}`);
-    }
-    return response;
-}
-
-module.exports = { injectTelegramComposer, patchTelegramComposer, isTelegramComposerAsset };
+module.exports = { patchTelegramComposer };

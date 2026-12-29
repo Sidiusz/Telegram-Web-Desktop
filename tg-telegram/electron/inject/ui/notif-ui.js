@@ -34,7 +34,12 @@ function _makeNativeNotice(opts){
         if(!close.querySelector('i.icon')){close.type='button';close.classList.add('Button','tiny','translucent','round');close.setAttribute('aria-label','Close');close.title='Close';close.innerHTML='<i class="icon icon-close" aria-hidden="true"></i>';}
         el.appendChild(close);
     }
-    shell.appendChild(el);w.appendChild(shell);requestAnimationFrame(()=>shell.classList.add('_in_'));
+    // The compositor can suspend a transition indefinitely at zero opacity
+    // while the window is in the tray. Mount hidden-window cards fully shown.
+    const animate=window.__twdVisualActive!==false&&!document.hidden;
+    if(!animate)shell.classList.add('_in_');
+    shell.appendChild(el);w.appendChild(shell);
+    if(animate)requestAnimationFrame(()=>shell.classList.add('_in_'));
     if(!cornerWrapObserver){
         cornerWrapObserver=new MutationObserver(ensureCornerWrap);
         cornerWrapObserver.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['open']});

@@ -46,7 +46,6 @@ function buildUiJs() {
 function readAll() {
     return {
         NOTIF_INTERCEPT_JS: rd('notif-intercept.js'),
-        AUDIO_JS: rd('audio.js'),
         EXTERNAL_JS: rd('external.js'),
         UI_JS: buildUiJs(),
     };

@@ -312,7 +312,8 @@ test('updater selects only our installer and never changes versions silently', (
 test('Telegram Web fallback is release-pinned and never follows master at runtime', () => {
     const fallback = read('electron/telegram-web-fallback.cjs');
     assert.match(fallback, /const FALLBACK_REF = '[0-9a-f]{40}'/);
-    assert.match(fallback, /const ref = FALLBACK_REF/);
+    assert.match(fallback, /const DEFAULT_BUILD = \{ ref: FALLBACK_REF/);
+    assert.match(fallback, /validBuild\(build\) && newer\(build.version, DEFAULT_BUILD.version\)/);
     assert.doesNotMatch(fallback, /commits\/master|git\/info\/refs|resolveRemoteRef|startRefRefreshForNextSession/);
 });
 
@@ -1033,7 +1034,8 @@ test('manual launch maximizes while autostart stays hidden', () => {
     assert.match(main, /showMainWindow\(win, true\)/);
     assert.match(main, /startHidden: initialAutostart/);
     assert.doesNotMatch(main, /powerSaveBlocker|disable-renderer-backgrounding|disable-background-timer-throttling|disable-backgrounding-occluded-windows/);
-    assert.match(win, /backgroundThrottling: false/);
+    assert.match(win, /backgroundThrottling: true/);
+    assert.doesNotMatch(win, /AUDIO_JS/);
     assert.match(win, /const startHidden = options\.startHidden === true/);
     assert.match(win, /ready-to-show/);
     assert.match(win, /mainWindow\.maximize\(\)/);
@@ -1234,7 +1236,7 @@ test('custom UI stays inside Telegram Settings and keeps native navigation seman
     assert.doesNotMatch(panels, /String\(v\.notes\|\|''\)\.split\(\/\\r\?\\n\//);
     assert.doesNotMatch(panels, /function openAppSettingsNative/);
 
-    assert.match(bootstrap, /setupNativeWidgetCapture\(\)/);
+    assert.match(bootstrap, /captureWidgetTpl\(\)/);
     assert.match(bootstrap, /let bound=null, boundObserver=null, seq=0/);
     assert.match(bootstrap, /if\(boundObserver\)\{boundObserver\.disconnect\(\);boundObserver=null;\}/);
     assert.doesNotMatch(bootstrap, /setupNotificationSettingsSync\(\)/);
@@ -1555,7 +1557,8 @@ test('detached Telegram media releases decoder and canvas backing resources', ()
     const loader = read('electron/features.cjs');
     assert.match(loader, /readFeature\('media_cleanup\.js'\)/);
     assert.match(feature, /mutation\.removedNodes\.forEach\(collect\)/);
-    assert.match(feature, /if \(root\.parentElement && !root\.parentElement\.isConnected\) return/);
+    assert.match(feature, /new WeakRef\(el\)/);
+    assert.match(feature, /column && !column\.isConnected/);
     assert.match(feature, /el\.srcObject = null/);
     assert.match(feature, /el\.removeAttribute\('src'\)/);
     assert.match(feature, /el\.width = 0/);
@@ -1590,14 +1593,13 @@ test('Telegram media cache patch evicts only unreferenced blob URLs and keeps di
     assert.match(patched.body, /__twdMediaCacheDrop/);
     assert.match(patched.body, /__twdMediaCacheRefs/);
     assert.match(patched.body, /globalThis\.__twdMediaCacheStats/);
-    assert.match(patched.body, /if\([^)]*\.size<=96\)return/);
-    assert.match(patched.body, /if\([^)]*\.size<=64\)break/);
-    assert.match(patched.body, /refs\.has\(v\)/);
-    assert.match(patched.body, /URL\.revokeObjectURL\(v\)/);
+    assert.match(patched.body, /highWater = 96, target = 64/);
+    assert.match(patched.body, /refs\.has\(value\)/);
+    assert.match(patched.body, /URL\.revokeObjectURL\(value\)/);
 
     const win = read('electron/window.cjs');
-    assert.match(win, /injectTelegramMediaCache/);
-    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'desktop-1\.3\.13-web-a'/);
+    assert.match(win, /injectTelegramUi/);
+    assert.match(win, /WEB_ASSET_PATCH_REVISION = 'web-a-configurable-fps-v1'/);
     assert.match(win, /await ses\.clearCache\(\)/, 'a patch revision invalidates ordinary HTTP cache entries too');
     assert.match(win, /clearStorageData\(\{ origin: 'https:\/\/web\.telegram\.org', storages: \['cachestorage'\] \}\)/);
     assert.doesNotMatch(win, /storages: \[[^\]]*(?:cookies|indexdb|localstorage)/);
@@ -1613,15 +1615,15 @@ test('Telegram notification and media patches discover modules in current hashed
         'm=l?await Fl().catch(()=>void 0):void 0;if(m)navigator.serviceWorker.controller?.postMessage({type:`showMessageNotification`,' +
         'payload:{title:f,body:p,icon:d}});else{let r=B(),i={body:p,icon:d,badge:d,tag:String(t.id)};new Notification(f,i)}}export{Iu as t};';
     const patched = patchTelegramNotifications(sample);
-    assert.deepEqual({ ...patched, body: undefined }, { body: undefined, iconPatched: true, sinkPatched: true, gatePatched: true, runtimeExposed: true });
+    assert.deepEqual({ ...patched, body: undefined }, { body: undefined, iconPatched: true, sinkPatched: true, gatePatched: true, albumPatched: true, runtimeExposed: true });
     assert.match(patched.body, /let d=L\(\)\.passcode\.isScreenLocked\?void 0:await __twdNotifyIcon\(\(\)=>Nu\(e\)\)/);
     assert.match(patched.body, /if\(m\)__twdNotifySink\(\{type:`showMessageNotification`/);
     assert.match(patched.body, /setGlobal:\(state,options\)=>S\(state,options\)/);
     assert.doesNotMatch(patched.body, /!navigator\.serviceWorker\?\.controller\)return/, 'a missing SW controller no longer drops the notification');
     assert.equal(patchTelegramNotifications(patched.body).body, patched.body);
     assert.match(read('electron/tg-notification-patch.cjs'), /\(\?:lock\|useMultiaccountInfo\|index\)/);
-    const { MEDIA_CHUNK_RE } = require('../electron/tg-media-cache.cjs');
-    assert.equal(MEDIA_CHUNK_RE.test('/a/assets/new-hash.js'), true, 'media patch scans current hashed asset chunks by module marker');
+    const { isTelegramUiAsset } = require('../electron/tg-ui-runtime.cjs');
+    assert.equal(isTelegramUiAsset('https://web.telegram.org/a/assets/new-hash.js'), true, 'media patch scans current hashed asset chunks by module marker');
 });
 
 test('Telegram notifications are not held hostage by avatar downloads or a missing SW controller', async () => {
@@ -1685,7 +1687,7 @@ test('Telegram notifications are not held hostage by avatar downloads or a missi
     const bootstrap = read('electron/inject/ui/bootstrap.js');
     assert.match(bootstrap, /chatTypeLoad=new Promise\(function\(resolve\)\{\s*\/\/[^\n]*\n\s*setTimeout\(resolve,3000\);/);
     const win = read('electron/window.cjs');
-    assert.match(win, /const ASSET_TRANSFORMS = \[[^\]]*injectTelegramNotifications\]/);
+    assert.match(win, /const ASSET_TRANSFORMS = \[[^\]]*injectTelegramNotifications, injectTelegramUi\]/);
     assert.match(win, /for \(const transform of ASSET_TRANSFORMS\) resp = await transform\(resp, url\);/);
 });
 
@@ -1778,11 +1780,11 @@ test('composing an edit uses the caption limit and preserves oversized captions 
 });
 
 test('rich composer paste uses browser scroll anchoring rules and current hashed Vite chunks', () => {
-    const { isTelegramComposerAsset } = require('../electron/tg-composer-patch.cjs');
+    const { isTelegramUiAsset } = require('../electron/tg-ui-runtime.cjs');
     const patch = read('electron/tg-composer-patch.cjs');
     assert.doesNotMatch(patch, /installComposerPasteScrollGuard|scrollTop = top/);
-    assert.equal(isTelegramComposerAsset('https://web.telegram.org/a/assets/new-hash.js'), true);
-    assert.equal(isTelegramComposerAsset('https://web.telegram.org/a/assets/new-hash.css'), false);
+    assert.equal(isTelegramUiAsset('https://web.telegram.org/a/assets/new-hash.js'), true);
+    assert.equal(isTelegramUiAsset('https://web.telegram.org/a/assets/new-hash.css'), false);
     const base = read('electron/features/desktop_like_base.js');
     assert.match(base, /#MiddleColumn \.MessageList[\s\S]{0,1000}overflow-anchor: auto !important/);
     assert.match(base, /#MiddleColumn \.Composer \[contenteditable="true"\],[\s\S]{0,120}overflow-anchor: none !important/);
@@ -2136,6 +2138,15 @@ test('settings are read once per load and written once per save', () => {
         assert.equal(main.writes, 1, 'saving unchanged settings writes nothing');
         saveSettings({ notif_volume: 'loud' });
         assert.equal(main.writes, 1, 'invalid values are ignored');
+        const limits = () => {
+            const { fps_active, fps_inactive, fps_background } = loadSettings();
+            return [fps_active, fps_inactive, fps_background];
+        };
+        assert.deepEqual(limits(), [90, 30, 1]);
+        saveSettings({ fps_active: 165, fps_inactive: 45, fps_background: 5 });
+        assert.deepEqual(limits(), [165, 45, 5]);
+        saveSettings({ fps_active: 361, fps_inactive: 1.5, fps_background: 0 });
+        assert.deepEqual(limits(), [165, 45, 5]);
     } finally {
         Module._load = origLoad;
         delete require.cache[require.resolve('../electron/settings.cjs')];
@@ -2154,7 +2165,7 @@ test('every injected script compiles exactly as it is shipped', () => {
         const { getScripts } = require('../electron/scripts.cjs');
         const { loadFeatureScripts } = require('../electron/features.cjs');
         const scripts = getScripts();
-        for (const name of ['UI_JS', 'NOTIF_INTERCEPT_JS', 'AUDIO_JS', 'EXTERNAL_JS']) {
+        for (const name of ['UI_JS', 'NOTIF_INTERCEPT_JS', 'EXTERNAL_JS']) {
             assert.doesNotThrow(() => new vm.Script(scripts[name], { filename: name }), `${name} must parse`);
         }
         for (const layout of ['native', 'left', 'wide']) {
@@ -2223,11 +2234,12 @@ test('Telegram media cache never hands back a revoked blob for a fresh or on-scr
     assert.equal(patched.patched, true);
     let clock = 1_000_000;
     const onScreen = new Set();
+    let trim, scheduled = 0;
     const revoked = new Set();
     const context = {
         Date: { now: () => clock },
         URL: { revokeObjectURL: v => revoked.add(v) },
-        setTimeout: () => 0,
+        setTimeout: fn => { trim = fn; return ++scheduled; }, clearTimeout: () => {},
         document: {
             querySelectorAll: sel => sel.startsWith('img[src^="blob:"]')
                 ? [...onScreen].map(src => ({ src, currentSrc: src })) : [],
@@ -2241,6 +2253,9 @@ test('Telegram media cache never hands back a revoked blob for a fresh or on-scr
     for (let i = 0; i < 70; i++) { Ot(`r${i}`, `blob:r${i}`); onScreen.add(`blob:r${i}`); }
     for (let i = 0; i < 30; i++) Ot(`u${i}`, `blob:u${i}`);
     clock += 120_000;
+    assert.equal(scheduled, 1, 'a burst schedules one cleanup');
+    trim();
+    assert.equal(vt.size, 70, 'unreferenced entries expire without another download');
     const fresh = Ot('new', 'blob:new');
     assert.equal(fresh, 'blob:new');
     assert.equal(revoked.has('blob:new'), false, 'the entry being stored must never be revoked');
@@ -2254,6 +2269,10 @@ test('Telegram media cache never hands back a revoked blob for a fresh or on-scr
     for (let i = 0; i < 10; i++) Ot(`q${i}`, `blob:q${i}`);
     assert.equal([...revoked].some(v => /^blob:[pq]/.test(v)), false, 'recently used entries stay alive');
     assert.ok(vt.size > 96);
+    Ot('swap','blob:first'); Ot('swap','blob:second');
+    clock += 1100; trim();
+    assert.ok(revoked.has('blob:first'));
+    assert.equal(Ct('swap'), 'blob:second');
     assert.equal(context.__twdMediaCacheStats().protectMs, 60000);
 });
 
@@ -2298,7 +2317,8 @@ test('visual maintenance is event-driven instead of hot polling', () => {
     assert.doesNotMatch(filter, /},700\)/);
 
     assert.match(desktop, /scheduleMessageRefresh/);
-    assert.match(desktop, /new MutationObserver\(function\(\)\{ scheduleMessageRefresh\(\); \}\)/);
+    assert.match(desktop, /dirtyRows\.add\(row\)/);
+    assert.match(desktop, /roots\.forEach\(recolorAppendixes\)/);
     assert.match(desktop, /10000/);
     assert.doesNotMatch(desktop, /setInterval\(tick,\s*1000\)/);
     assert.doesNotMatch(desktop, /avatarBurst/);
@@ -2460,44 +2480,6 @@ test('the download spinner stays while Telegram is still loading a big file into
 
 test('only one download indicator shows while Telegram draws its own progress ring', () => {
     assert.match(read('electron/inject/ui/core.js'), /\.File:has\(\.file-progress \.ProgressSpinner\) \._tgdl_spinner_\{display:none;\}/);
-});
-
-test('moving to a shorter screen keeps the chat at the bottom and refreshes Web A scroll offset', () => {
-    const src = read('electron/inject/ui/bootstrap.js');
-    const start = src.indexOf('(function syncScrollOffsetOnResize(){');
-    const block = src.slice(start, src.indexOf('    bind();\n})();\n', start) + '    bind();\n})();\n'.length);
-    let roCallback = null;
-    const scrolls = [];
-    const list = {
-        scrollHeight: 5000, scrollTop: 4123, clientHeight: 877,
-        dispatchEvent(ev) { scrolls.push(ev.type); },
-    };
-    const listeners = {};
-    const context = {
-        WeakMap, WeakSet,
-        Event: class { constructor(type) { this.type = type; } },
-        ResizeObserver: class { constructor(cb) { roCallback = cb; } observe() {} },
-        MutationObserver: class { observe() {} },
-        requestAnimationFrame: fn => fn(),
-        document: {
-            documentElement: {},
-            addEventListener: (name, fn) => { listeners[name] = fn; },
-            querySelectorAll: () => [list],
-        },
-    };
-    vm.createContext(context);
-    vm.runInContext(block, context);
-    list.clientHeight = 697;
-    roCallback([{ target: list }]);
-    assert.equal(list.scrollTop, 5000 - 697, 'a chat that was at the bottom stays at the bottom');
-
-    listeners.scroll({ target: list });
-    list.scrollTop = 3000;
-    listeners.scroll({ target: list });
-    list.clientHeight = 877;
-    roCallback([{ target: list }]);
-    assert.equal(list.scrollTop, 3000, 'a chat scrolled up into history is not moved');
-    assert.deepEqual(scrolls, ['scroll'], 'Web A is told to re-read its offset');
 });
 
 test('chat avatars follow Telegram renaming its avatar image class', () => {

@@ -338,11 +338,78 @@ try {
             }
             const NativeWorker = window.Worker;
             if (NativeWorker && !window.__twdNativeWorker) {
+                const effects = new Set();
+                const limits = { fps_active: 90, fps_inactive: 30, fps_background: 1 };
+                const idleMs = 3000;
+                let lastInput = performance.now(), timer, visualRate, interactive;
+                function applyFrameLimits(settings) {
+                    for (const key of Object.keys(limits)) {
+                        const value = settings?.[key];
+                        if (Number.isInteger(value) && value >= 1 && value <= 360) limits[key] = value;
+                    }
+                    updateVisualRate();
+                }
+                document.addEventListener('DOMContentLoaded', () => {
+                    const bridge = window.tgBridge;
+                    if (!bridge) return;
+                    bridge.onSettingsChanged(applyFrameLimits);
+                    bridge.invoke('get_settings').then(applyFrameLimits).catch(() => {});
+                }, { once: true });
+                function updateVisualRate() {
+                    // Chromium can keep the hidden flag after Windows restores focus.
+                    const hidden = window.__twdVisualActive === false || (document.hidden && !document.hasFocus());
+                    const remaining = idleMs - (performance.now() - lastInput);
+                    // Distinct modes can have the same configured rate.
+                    interactive = !hidden && remaining > 0 && document.hasFocus();
+                    const rate = hidden ? limits.fps_background : interactive ? limits.fps_active : limits.fps_inactive;
+                    if (interactive && timer === undefined) {
+                        timer = setTimeout(() => {
+                            timer = undefined;
+                            updateVisualRate();
+                        }, Math.ceil(remaining));
+                    }
+                    if (rate === visualRate) return;
+                    visualRate = rate;
+                    window.__twdVisualRate = rate;
+                    window.__twdPageClock?.setRate(rate);
+                    for (const ref of effects) {
+                        const worker = ref.deref();
+                        if (worker) worker.postMessage({ __twdVisualRate: rate });
+                        else effects.delete(ref);
+                    }
+                }
+                function resumeEffects() {
+                    if (!interactive && !document.hasFocus()) return;
+                    lastInput = performance.now();
+                    if (!interactive) updateVisualRate();
+                }
+                const passive = { capture: true, passive: true };
+                for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown', 'touchmove', 'resize']) {
+                    window.addEventListener(type, resumeEffects, passive);
+                }
+                window.addEventListener('focus', event => { if (event.isTrusted) resumeEffects(); });
+                window.addEventListener('blur', () => {
+                    lastInput = -Infinity;
+                    updateVisualRate();
+                });
+                document.addEventListener('visibilitychange', event => {
+                    if (!event.isTrusted) return;
+                    if (!document.hidden) lastInput = performance.now();
+                    updateVisualRate();
+                });
+                window.addEventListener('__twd_window_state', () => {
+                    if (window.__twdVisualActive) lastInput = performance.now();
+                    updateVisualRate();
+                });
+                updateVisualRate();
                 window.Worker = class RoutedWorker extends NativeWorker {
                     constructor(url, options) {
                         let target = url;
+                        let effect = false;
                         try {
                             const u = new URL(String(url), window.location.href);
+                            effect = u.origin === 'https://web.telegram.org' &&
+                                /^\/a\/(gpuCanvas|snowfall)\.worker-[\w-]+\.js$/.test(u.pathname);
                             if (u.hostname === 'web.telegram.org' && u.pathname.startsWith('/a/') && /\/(?:worker-[^/]+|index\.worker-[^/]+)\.js$/i.test(u.pathname)) {
                                 u.searchParams.set('__twd_proxy', '1');
                                 u.searchParams.set('__twd_proxy_rev', proxyWorkerNonce);
@@ -351,6 +418,16 @@ try {
                             }
                         } catch (_) {}
                         super(target, options);
+                        if (effect) {
+                            const ready = event => {
+                                if (!event.data?.__twdVisualClockReady) return;
+                                event.stopImmediatePropagation();
+                                this.removeEventListener('message', ready, true);
+                                effects.add(new WeakRef(this));
+                                this.postMessage({ __twdVisualRate: visualRate });
+                            };
+                            this.addEventListener('message', ready, true);
+                        }
                         try { this.addEventListener('message', historyHandleWorkerMessage); } catch (_) {}
                     }
                 };

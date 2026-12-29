@@ -94,6 +94,7 @@ async function telegramTarget(port) {
   fs.writeFileSync(path.join(profile, 'settings.json'), JSON.stringify({
     proxy_mode: 'always', popup_notifications: true, notif_sound: false,
     minimize_to_tray: true, proxy_web_fallback: true, save_path: smokeDownloads,
+    fps_active: 120, fps_inactive: 24, fps_background: 5,
   }));
   const port = await freePort();
   const electron = require('electron');
@@ -117,7 +118,7 @@ async function telegramTarget(port) {
     const text = String(chunk);
     log = (log + text).slice(-30000);
     for (const line of text.split(/\r?\n/)) {
-      if (/\[(?:TWD-NOTIF|TWD-MEMORY|TWD-COMPOSER|TWD-FORUM|TG-PROXY-BRIDGE)\]/.test(line)) events = (events + line + '\n').slice(-200000);
+      if (/\[(?:TWD-CHAT|TWD-BADGE|TWD-NOTIF|TWD-MEMORY|TWD-COMPOSER|TWD-FORUM|TG-PROXY-BRIDGE)\]/.test(line)) events = (events + line + '\n').slice(-200000);
     }
   };
   child.stdout.on('data', collect);
@@ -152,6 +153,36 @@ async function telegramTarget(port) {
       'patched Telegram modules in page'
     );
     assert.equal(bundleHooks, true);
+    await waitFor(() => cdp.eval('typeof window.__twdPageClock?.setCall === "function" && window.__twdVisualRate === 5'),
+      5000, 'hidden window loads the saved background FPS on startup');
+    await cdp.eval('window.tgBridge.invoke("save_settings",{settings:{fps_active:90,fps_inactive:30,fps_background:1}})');
+    await waitFor(() => cdp.eval('window.__twdVisualRate === 1'), 5000, 'settings change updates the live frame rate');
+    const saved = JSON.parse(fs.readFileSync(path.join(profile, 'settings.json'), 'utf8'));
+    assert.deepEqual([saved.fps_active, saved.fps_inactive, saved.fps_background], [90, 30, 1]);
+    assert.match(await cdp.eval('String(window.__twdWebVersion)'), /^\d+\.\d+\.\d+$/);
+    const cleanup = await cdp.eval(`(async()=>{
+      const host=document.createElement('div');
+      host.innerHTML='<div id="MiddleColumn"><canvas width="80"></canvas><canvas width="60"></canvas></div>';
+      document.body.append(host);
+      try {
+        await new Promise(resolve=>setTimeout(resolve,650));
+        const [retired,kept]=host.querySelectorAll('canvas');
+        const next=document.createElement('div');
+        next.id='MiddleColumn';
+        host.firstChild.replaceWith(next);
+        await Promise.resolve();
+        next.append(kept);
+        const added=document.createElement('canvas');
+        next.append(added);
+        added.remove();
+        await new Promise(resolve=>setTimeout(resolve,1400));
+        return [retired.width,kept.width,added.width];
+      } finally {host.remove();}
+    })()`);
+    assert.deepEqual(cleanup,[0,60,0],'release retired canvases across column replacement and preserve reused media');
+    assert.match(events, /\[TWD-CHAT\] stale history restriction responses guarded/);
+    assert.match(events, /\[TWD-BADGE\] unread state listener installed/);
+    if (process.platform === 'win32') assert.match(events, /\[TWD-BADGE\] desktop owns taskbar overlay/);
 
     const blocked = await cdp.eval('window.tgBridge.invoke("__smoke_unknown__").then(()=>"allowed",e=>"blocked:"+e.message)');
     assert.match(blocked, /^blocked:/);
@@ -179,11 +210,16 @@ async function telegramTarget(port) {
     // Supply the real chat button's base dimensions so login-page CSS cannot fill the test composer.
     // Real Web A stylesheets + a synthetic chat: the forward bar must not squeeze the input,
     // and inline media load/cancel must not open a save-to-disk card.
-    await cdp.eval(`(async()=>{
+    const gpuPatch = await cdp.eval(`(async()=>{
       const html=await (await fetch('/a/')).text();
+      let gpuWorker;
       const found=new Set([...html.matchAll(/assets\\/([\\w.-]+\\.css)/g)].map(m=>m[1]));
       for(const m of html.matchAll(/assets\\/([\\w.-]+\\.js)/g)){
-        try{for(const c of (await (await fetch('/a/assets/'+m[1])).text()).matchAll(/(?:useConnectionStatus|useLongPress|main)-[\\w-]+\\.css/g))found.add(c[0]);}catch(_){}
+        try{
+          const asset=await (await fetch('/a/assets/'+m[1])).text();
+          gpuWorker ||= asset.match(/gpuCanvas\\.worker-[\\w-]+\\.js/)?.[0];
+          for(const c of asset.matchAll(/(?:useConnectionStatus|useLongPress|main)-[\\w-]+\\.css/g))found.add(c[0]);
+        }catch(_){}
       }
       for(const f of found){const l=document.createElement('link');l.rel='stylesheet';l.href='/a/assets/'+f;document.head.appendChild(l);await new Promise(r=>{l.onload=l.onerror=r;});}
       const host=document.createElement('div');host.id='twd-smoke-chat';
@@ -200,7 +236,11 @@ async function telegramTarget(port) {
         +'<button class="Button composer-action-button round" style="width:3rem;height:3rem;flex-shrink:0"></button></div></div>'
         +'<button class="Button main-button" style="width:3rem;height:3rem;flex:0 0 3rem"></button></div></div></div>';
       document.body.appendChild(host);
+      if(!gpuWorker)return false;
+      const shaderWorker=await (await fetch('/a/'+gpuWorker)).text();
+      return shaderWorker.includes('__twdVisualClockReady') && shaderWorker.includes('function twdTileBounds(') && shaderWorker.includes('twdDrawTile(i,n,b,moving,now)');
     })()`);
+    assert.equal(gpuPatch,true,'Web A loads the recognized spoiler worker with the adaptive clock and bounded particle pass');
     const composerLayout = await cdp.eval(`(()=>{
       const c=document.getElementById('smoke-composer'),w=c.querySelector('.composer-wrapper'),input=w.querySelector('#message-input-text');
       const withBar=w.getBoundingClientRect().width;
@@ -247,6 +287,48 @@ async function telegramTarget(port) {
     assert.equal(longMessageUrl.break, 'anywhere');
 
     const wideLayoutSource = fs.readFileSync(path.join(root, 'electron', 'features', 'desktop_like_wide.js'), 'utf8');
+    const actions = await cdp.eval(`(()=>{
+      const host=document.querySelector('#twd-smoke-chat #MiddleColumn');
+      const standard=document.getElementById('twd-feature-desktop-standard');
+      const list=document.createElement('div');
+      list.innerHTML='<div class="messages-container"><div class="Message open"><div class="message-content-wrapper">'
+        +'<div class="message-content text has-action-button"><div class="text-content">'+('wide message '.repeat(45))+'</div>'
+        +'<div class="message-action-buttons-container"><div class="message-action-buttons message-action-buttons-shown">'
+        +'<button class="Button round message-action-button"><i class="icon icon-share-filled"></i></button></div></div>'
+        +'</div></div></div></div>';
+      host.appendChild(list);
+      const row=list.querySelector('.Message'),bubble=row.querySelector('.message-content'),button=row.querySelector('button');
+      const samples=[];
+      try{
+        for(const mode of ['left','wide']){
+          if(mode==='wide'){standard.sheet.disabled=true;(0,eval)(${JSON.stringify(wideLayoutSource)});}
+          for(const panel of [0,360]){
+            list.style.setProperty('--tgdl-rc',panel+'px');
+            for(const chat of ['channel','group','own']){
+              list.className='MessageList'+(chat==='channel'?' no-avatars':'');
+              row.classList.toggle('own',chat==='own');
+              for(const media of [false,true]){
+                bubble.classList.toggle('media',media);
+                bubble.style.width=media?'1400px':'';
+                const r=list.getBoundingClientRect(),b=bubble.getBoundingClientRect(),a=button.getBoundingClientRect();
+                samples.push({mode,panel,chat,media,width:a.width,gap:a.left-b.right,
+                  clearance:r.left+list.clientWidth-a.right,viewport:list.clientWidth});
+              }
+            }
+          }
+        }
+        return samples;
+      }finally{
+        document.getElementById('twd-feature-desktop-wide')?.remove();
+        standard.sheet.disabled=false;
+        list.remove();
+      }
+    })()`);
+    for(const sample of actions){
+      assert.ok(sample.width>=30 && sample.gap>=0 && sample.clearance>=0,
+        `forward button must fit beside its bubble: ${JSON.stringify(sample)}`);
+      if(sample.panel)assert.ok(sample.viewport<actions[0].viewport,'right panel narrows the list');
+    }
     const mediaCaptions = await cdp.eval(`(()=>{
       const host=document.querySelector('#twd-smoke-chat #MiddleColumn'),standard=document.getElementById('twd-feature-desktop-standard');
       const legacy=document.createElement('style');
@@ -529,15 +611,35 @@ async function telegramTarget(port) {
       finally { c.close(); }
     }, 10000, 'notification delivered through SW-less sink');
     assert.equal(sinkPopup, true);
+    // Feed the desktop reader a reaction-only snapshot without changing Telegram's own store.
+    const reactionStart = events.length;
+    await cdp.eval(`(() => {
+      const runtime = window.__tgRuntime, get = runtime.getGlobal;
+      const snapshot = {
+        chats: { listIds: { active: ['1'] } },
+        messages: { byChatId: { 1: { threadsById: { '-1': { readState: { unreadCount: 0, unreadReactionsCount: 1 } } } } } }
+      };
+      window.restoreBadgeReader = () => { runtime.getGlobal = get; window.__twdUnreadChanged(snapshot, get()); };
+      runtime.getGlobal = () => snapshot;
+      window.__twdUnreadChanged(get(), snapshot);
+      return true;
+    })()`);
+    try {
+      await waitFor(() => events.slice(reactionStart).includes('[TWD-BADGE] applied 1'), 5000, 'reaction-only tray and taskbar badge');
+    } finally {
+      await cdp.eval('window.restoreBadgeReader(); delete window.restoreBadgeReader');
+    }
+    await waitFor(() => /applied 1[\s\S]*\[TWD-BADGE\] applied 0/.test(events.slice(reactionStart)), 5000, 'reaction badge clears');
     const badge = await cdp.eval(`(async()=>{
       const invoke=window.tgBridge.invoke;
       const missing=await invoke('set_notifications_count',{count:4});
       const dataURL=await invoke('get_tray_base');
-      const applied=await invoke('set_notifications_count',{count:4,dataURL});
+      const trayOnly=await invoke('set_notifications_count',{count:4,dataURL});
+      const applied=await invoke('set_notifications_count',{count:4,dataURL,overlay:dataURL});
       const cleared=await invoke('set_notifications_count',{count:0});
-      return {missing:missing.ok,applied:applied.ok,cleared:cleared.ok};
+      return {missing:missing.ok,trayOnly:trayOnly.ok,applied:applied.ok,taskbar:applied.taskbarUpdated,cleared:cleared.ok};
     })()`);
-    assert.deepEqual(badge, { missing: false, applied: true, cleared: true });
+    assert.deepEqual(badge, { missing: false, trayOnly: process.platform !== 'win32', applied: true, taskbar: true, cleared: true });
 
     // Force the Telegram renderer to crash. window.cjs must recover it in-place.
     try { await cdp.call('Page.crash'); } catch (_) {}

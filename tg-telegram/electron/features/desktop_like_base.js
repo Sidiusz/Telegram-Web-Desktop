@@ -18,13 +18,6 @@
         }
         ._tg_right_open #MiddleColumn .MessageList { transform: none !important; }
 
-        #MiddleColumn .Message .message-content {
-            max-width: min(var(--max-width, 30rem), var(--tgdl-avail, 100vw)) !important;
-        }
-        #MiddleColumn .Message .message-content-wrapper {
-            max-width: var(--tgdl-avail, none) !important;
-        }
-
         #MiddleColumn .middle-column-footer {
             width: calc(100% - var(--tgdl-rc, 0px)) !important;
             max-width: calc(100% - var(--tgdl-rc, 0px)) !important;
@@ -65,6 +58,13 @@
         #MiddleColumn .Message .web-page-preview {
             min-width: 0 !important;
             max-width: 100% !important;
+        }
+
+        /* Web A positions the action strip 3rem outside the bubble. Size
+           against the row after avatar padding and sidebar layout. */
+        #MiddleColumn .Message > .message-content-wrapper:has(> .message-content.has-action-button),
+        #MiddleColumn .Message > .message-content-wrapper:has(> .message-content > .message-action-buttons-container) {
+            max-width: calc(100% - 3rem) !important;
         }
 
         /* Wrap long URLs while leaving the caption's native width intact.

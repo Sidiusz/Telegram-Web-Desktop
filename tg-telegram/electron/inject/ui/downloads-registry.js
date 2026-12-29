@@ -32,11 +32,20 @@ const DL = window.__tgdl = (function(){
     // открытии чата сеем в registry как completed, чтобы показать галочку/«открыть».
     let savedDl = [];
     function currentPeer(){
-        const a = document.querySelector('#MiddleColumn .Avatar[data-peer-id]');
+        const a = document.querySelector('#MiddleColumn .MiddleHeader .Avatar[data-peer-id]') ||
+            document.querySelector('#MiddleColumn .Avatar[data-peer-id]');
         return a ? a.getAttribute('data-peer-id') : null;
     }
+    let refreshSequence=0;
     function refreshSaved(){
-        return INV('get_downloads').then(function(d){ savedDl = d||[]; restoreForChat(); }).catch(function(){});
+        const peerId=currentPeer(),seq=++refreshSequence;
+        if(!peerId)return Promise.resolve();
+        return INV('get_downloads',{peerId}).then(function(d){
+            if(seq!==refreshSequence||peerId!==currentPeer())return;
+            savedDl=d||[];
+            restoreForChat();
+            refreshViewer();
+        }).catch(function(){});
     }
     function restoreForChat(){
         const pid = currentPeer(); if(!pid) return;
@@ -57,9 +66,9 @@ const DL = window.__tgdl = (function(){
                     mid:mid, peer:String(pid), id:r.id, filename:r.filename, status:'completed',
                     recv:Number(r.recv)||0, total:Number(r.total)||0
                 };
-                applyToMessage(mid);
             }
         }
+        scanMessages();
     }
 
     // Renderer-side: запомнить что кликнули файл с mid/filename.
@@ -152,6 +161,7 @@ const DL = window.__tgdl = (function(){
             applyToMessage(mid);
         } else if(data.type==='done'){
             const mid = byId[data.id]; if(!mid)return;
+            delete byId[data.id];
             const r = registry[mid]; if(!r)return;
             r.status = data.status==='completed' ? 'completed' : (data.status==='cancelled' ? 'cancelled' : 'failed');
             if(Number.isFinite(Number(data.received)))r.recv=Math.max(0,Number(data.received));
@@ -171,7 +181,7 @@ const DL = window.__tgdl = (function(){
         const r = registry[mid]; if(!r)return;
         if(r.peer && r.peer!==String(currentPeer()||'')) return;   // message ids repeat across chats
         const msg = document.querySelector('#MiddleColumn .Message[data-message-id="'+mid+'"]');
-        if(!msg) return;                                   // виртуализировано — пропустим, интервал доберёт
+        if(!msg) return;
         paintMessage(msg, r);
     }
     // ВАЖНО: родные ноды TG (.action-icon, .file-icon) НЕ мутируем — иначе ломается
@@ -264,7 +274,10 @@ const DL = window.__tgdl = (function(){
     function scanMessages(){
         if(window.__twdVisualActive===false) return;
         const peer = String(currentPeer()||'');
-        for(const mid in registry){ const r=registry[mid]; if(!r.peer || r.peer===peer) applyToMessage(mid); }
+        document.querySelectorAll('#MiddleColumn .Message[data-message-id] .File').forEach(file=>{
+            const msg=file.closest('.Message[data-message-id]'),r=registry[msg.dataset.messageId];
+            if(r&&(!r.peer||r.peer===peer))paintMessage(msg,r);
+        });
         applyLongExt();
     }
 
@@ -307,22 +320,35 @@ const DL = window.__tgdl = (function(){
             refreshSaved();   // обновит savedDl свежим exists → restoreForChat отфильтрует
         }
     }
-    // Страховочный таймер (виртуализация/редкие случаи).
-    setInterval(scanMessages, 600);
-    // TG перерисовывает .action-icon после своей загрузки и при повторном входе в
-    // диалог — затирая наш оверлей. MutationObserver ловит перерисовку и сразу
-    // переприменяет, без задержки таймера. Дебаунс 50мс; paint идемпотентен
-    // (повторный проход не мутирует DOM → не зациклится). Смена/открытие чата
-    // детектится здесь же (через restoreForChatIfPeerChanged) и перезапрашивает ФС.
-    let _moT=null;
-    const _mo=new MutationObserver(function(){
-        if(_moT)return;
-        _moT=setTimeout(function(){_moT=null;scanMessages();injectFolderMenuItem();restoreForChatIfPeerChanged();},50);
+    // Virtualized rows are mounted and recycled. Only touch files that exist
+    // on screen, regardless of the size of the saved download registry.
+    let refreshTimer;
+    function refreshDownloads(){
+        refreshTimer=null;
+        if(window.__twdVisualActive===false)return;
+        restoreForChatIfPeerChanged();
+        scanMessages();
+        injectFolderMenuItem();
+        refreshViewer();
+    }
+    function queueRefresh(){
+        if(!refreshTimer)refreshTimer=setTimeout(refreshDownloads,50);
+    }
+    const relevant='.File,.MessageContextMenu_items,.MiddleHeader .Avatar[data-peer-id],#MediaViewer';
+    const observer=new MutationObserver(records=>{
+        if(window.__twdVisualActive===false||refreshTimer)return;
+        for(const record of records){
+            if(record.target.closest?.(relevant)||
+                (record.attributeName==='data-message-id'&&record.target.querySelector('.File'))){queueRefresh();return;}
+            for(const node of record.addedNodes){
+                if(node.nodeType===1&&(node.matches(relevant)||node.querySelector(relevant))){queueRefresh();return;}
+            }
+        }
     });
-    (function startMO(){
-        if(document.body) _mo.observe(document.body,{childList:true,subtree:true});
-        else setTimeout(startMO,200);
-    })();
+    observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-peer-id','data-message-id','src','open']});
+    window.addEventListener('__twd_window_state',e=>{if(e.detail?.active)queueRefresh();});
+    document.addEventListener('transitionend',e=>{if(e.target.closest?.('#MediaViewer'))queueRefresh();},true);
+    queueRefresh();
 
     // ── Клик-перехват на .File (capture) ─────────────────────────────────
     // Ловим mid+filename до того, как TG начнёт скачивание. Не блокируем клик —
@@ -532,7 +558,6 @@ const DL = window.__tgdl = (function(){
             } else if(!dl && corner){ corner.remove(); }
         }
     }
-    setInterval(refreshViewer, 500);
     // Клик по кнопке «Загрузка» в просмотрщике — запоминаем mid, чтобы привязать
     // будущий will-download к сообщению (иначе медиа-загрузка уходит в «несвязанное»).
     document.addEventListener('click', function(e){
@@ -544,7 +569,6 @@ const DL = window.__tgdl = (function(){
         }
     }, true);
     window.tgBridge.onDownloadEvent(onEvent);
-    refreshSaved();   // подтянуть сохранённые загрузки и восстановить статус в чате
 
     return { registry, byId, fmtBytes, fmtProgress, expectDownload, refreshSaved,
              viewerDownloadButton:viewerDlBtn,

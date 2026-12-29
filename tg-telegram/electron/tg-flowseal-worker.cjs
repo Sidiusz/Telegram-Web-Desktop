@@ -57,14 +57,16 @@ function patchTelegramHttpFallback(body) {
 // publish a rejection that races with navigation. Stop it before shouldThrow
 // (fetchMessages would otherwise apply the restriction to the whole dialog).
 function patchStaleChannelRestriction(body) {
-    const invoke = /(\b([\w$]+)=[\w$]+\?[\w$]+\.getThreadSignal\([\w$]+\):[\w$]+\.signal\}[^]{0,190}?try\{let [\w$]+=await [\w$]+\.invoke\(([\w$]+),[\w$]+,\2,[\w$]+\);[^]{0,200}?\}catch\(([\w$]+)\)\{if\()([\w$]+)(\)return;(?=if\(\(\4 instanceof))/g;
+    // Match the invocation and its own ignore-errors guard. The dispatcher
+    // following it differs between the direct and fallback workers.
+    const invoke = /(\b([\w$]+)=[\w$]+\?[\w$]+\.getThreadSignal\([\w$]+\):[\w$]+\.signal\}[^]{0,190}?try\{let [\w$]+=await [\w$]+\.invoke\(([\w$]+),[\w$]+,\2,[\w$]+\);[^{}]{0,200}\}catch\(([\w$]+)\)\{if\()([\w$]+)(\)return;)/g;
     const matches = [...body.matchAll(invoke)];
     if (matches.length !== 1) return { body, patched: false };
     const [match, prefix, signal, request, error, ignoreErrors, suffix] = matches[0];
-    // View counters and read metrics are background requests, including for
-    // forwarded/attributed posts whose source can be private independently.
+    // A restricted discussion, saved thread or forwarded source says nothing
+    // about membership of the parent dialog. GetHistory still owns that error.
     const background = `(${error}.errorMessage===\`CHANNEL_PRIVATE\`&&`
-        + `/^messages\\.(?:GetMessagesViews|ReportReadMetrics)$/i.test(${request}.className))`;
+        + `/^messages\\.(?:GetMessagesViews|ReportReadMetrics|GetMessagesReactions|GetDiscussionMessage|GetReplies|GetSavedHistory)$/i.test(${request}.className))`;
     const guarded = `${prefix}${ignoreErrors}||${signal}?.aborted||${background}${suffix}`;
     return { body: body.replace(match, () => guarded), patched: true };
 }

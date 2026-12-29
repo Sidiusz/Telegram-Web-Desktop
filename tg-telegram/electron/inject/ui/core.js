@@ -152,6 +152,9 @@ html._tgreading_ .bubble.menu-container.shown{opacity:0 !important;pointer-event
 ._twd-clarification_{margin:.5rem 1rem 0!important;padding:.75rem 0 .25rem!important;border-top:1px solid var(--color-borders,rgba(255,255,255,.1));}
 ._twd-card-divider_{height:1px;margin:.5rem 1rem;border:0;background:var(--color-borders,rgba(255,255,255,.1));}
 ._twd-panel-card_{margin-top:.5rem;}
+._twd-fps-row_ .multiline-item{min-width:0;flex:1 1 auto;}
+._twd-fps-input_{margin-inline-start:1rem;width:5rem;flex:none;box-sizing:border-box;padding:.375rem .5rem;background:transparent;color:var(--color-text);font:inherit;font-variant-numeric:tabular-nums;text-align:end;border:1px solid var(--color-borders,#888);border-radius:.5rem;}
+._twd-fps-input_:focus{outline:2px solid var(--color-primary,#8774e1);outline-offset:-1px;}
 ._twd-range-row_ .multiline-item{min-width:9rem;}
 ._twd-range-control_{margin-inline-start:auto;display:flex;align-items:center;gap:.75rem;width:22rem;min-width:22rem;flex:0 0 22rem;}
 ._twd-range-input_{width:100%;min-width:0;flex:1 1 auto;accent-color:var(--color-primary,#8774e1);cursor:pointer;}

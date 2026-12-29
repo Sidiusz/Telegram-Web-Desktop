@@ -1,10 +1,11 @@
 'use strict';
-const { BrowserWindow, session, app, net, Menu, MenuItem, screen, shell } = require('electron');
+const { BrowserWindow, session, app, net, Menu, MenuItem, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const { getScripts } = require('./scripts.cjs');
+const { createTaskbarBadge } = require('./taskbar-badge.cjs');
 const { loadAddonScripts } = require('./addons.cjs');
 const { loadFeatureScripts } = require('./features.cjs');
 const { addDownloadRecord, patchDownloadRecord, trackActive, untrackActive } = require('./downloads.cjs');
@@ -14,14 +15,13 @@ const { installFlowsealWsRoute, noteTelegramLoadFailure, isWebFallbackEnabled, c
 function blockedTransportResponse() {
     return new Response('', { status: 503, statusText: 'Blocked by proxy mode' });
 }
-const { fetchTelegramWebAFallback } = require('./telegram-web-fallback.cjs');
+const { fetchTelegramWebAFallback, webUpdates, rememberBuild } = require('./telegram-web-fallback.cjs');
 const { injectTelegramWorkerProxy } = require('./tg-flowseal-worker.cjs');
 const { injectTelegramExtendedPins, injectExtendedPinsPrelude } = require('./tg-extended-pins.cjs');
-const { injectTelegramMediaCache } = require('./tg-media-cache.cjs');
+const { injectTelegramUi } = require('./tg-ui-runtime.cjs');
 const { injectFolderUnread } = require('./tg-folder-unread.cjs');
 const { injectTelegramNotifications } = require('./tg-notification-patch.cjs');
 const { injectTelegramForward } = require('./tg-forward-patch.cjs');
-const { injectTelegramComposer } = require('./tg-composer-patch.cjs');
 const { injectTelegramViewerDownload } = require('./tg-viewer-download-patch.cjs');
 const { injectStartupSplash } = require('./startup-splash.cjs');
 
@@ -46,7 +46,7 @@ function startupBackground(theme) {
     return theme === 'light' ? '#ffffff' : '#212121';
 }
 
-const WEB_ASSET_PATCH_REVISION = 'desktop-1.3.13-web-a';
+const WEB_ASSET_PATCH_REVISION = 'web-a-configurable-fps-v1';
 async function refreshPatchedTelegramAssetCache(ses) {
     const marker = path.join(app.getPath('userData'), '.twd-web-assets-revision');
     try {
@@ -91,17 +91,40 @@ function freshWebAEntryUrl() {
     return `${TG_URL}?__twd_web_entry=${Date.now()}`;
 }
 
-function createTelegramAssetLoader(scheduleFallbackReload, forceFallback = false) {
+function createTelegramAssetLoader(scheduleFallbackReload, forceFallback = false, updates = null) {
     let mode = forceFallback ? 'fallback' : 'direct';
-    return async function fetchTelegramAsset(request, url) {
-        const { pathname } = new URL(url);
+    let build;
+    let accepting = false;
+    let trial;
+    function rollback() {
+        if (!trial) return false;
+        ({ mode, build } = trial.previous);
+        trial = null;
+        return true;
+    }
+    async function fetchTelegramAsset(request, url) {
+        const { pathname, searchParams } = new URL(url);
         const entry = pathname === '/a' || pathname === '/a/';
+        if (updates && request.method === 'GET' && isWebFallbackEnabled()) {
+            if (pathname === '/a/version.txt' && searchParams.has('__twd_current')) {
+                return updates.version(searchParams.get('__twd_current'), mode === 'fallback');
+            }
+            if (entry && accepting && searchParams.has('__twd_web_update')) {
+                accepting = false;
+                const update = updates.take();
+                if (update) {
+                    trial = { update, previous: { mode, build } };
+                    mode = update.direct ? 'direct' : 'fallback';
+                    build = update.direct ? undefined : update;
+                }
+            }
+        }
         if (mode === 'switching') {
             // Only the replacement document may start loading assets from the pinned build.
             if (!entry) throw new Error('Switching Web A build');
             mode = 'fallback';
         }
-        if (mode === 'fallback') return fetchTelegramWebAFallback(url);
+        if (mode === 'fallback') return fetchTelegramWebAFallback(url, build);
 
         const directOptions = { bypassCustomProtocolHandlers: true };
         if (request.method !== 'GET' || (!entry && !/\.(?:m?js|css|wasm)$/i.test(pathname))) {
@@ -145,6 +168,10 @@ function createTelegramAssetLoader(scheduleFallbackReload, forceFallback = false
             }
         }
 
+        if (rollback()) {
+            scheduleFallbackReload();
+            throw failure.error;
+        }
         noteTelegramLoadFailure(failure.reason);
         if (!isWebFallbackEnabled()) throw failure.error;
         if (entry) {
@@ -154,7 +181,16 @@ function createTelegramAssetLoader(scheduleFallbackReload, forceFallback = false
         mode = 'switching';
         scheduleFallbackReload();
         throw failure.error;
+    }
+    fetchTelegramAsset.accept = () => { accepting = true; };
+    fetchTelegramAsset.rollback = rollback;
+    fetchTelegramAsset.trial = () => trial;
+    fetchTelegramAsset.confirm = async (attempt) => {
+        if (!attempt || attempt !== trial) return;
+        trial = null;
+        if (!attempt.update.direct) await rememberBuild(attempt.update);
     };
+    return fetchTelegramAsset;
 }
 
 function createWindow(state, onTelegramLink, options = {}) {
@@ -166,7 +202,7 @@ function createWindow(state, onTelegramLink, options = {}) {
     installFlowsealWsRoute(session.defaultSession, initialSettings);
     let fallbackReloadScheduled = false;
     const fetchTelegramAsset = createTelegramAssetLoader(scheduleFallbackReload,
-        process.env.TWD_SMOKE_HIDDEN === '1' && process.env.TWD_SMOKE_FALLBACK === '1');
+        process.env.TWD_SMOKE_HIDDEN === '1' && process.env.TWD_SMOKE_FALLBACK === '1', webUpdates());
     function isWebAUrl(url, protocol) {
         try {
             const u = new URL(url);
@@ -214,7 +250,7 @@ function createWindow(state, onTelegramLink, options = {}) {
         } catch (_) { return false; }
     });
 
-    const ASSET_TRANSFORMS = [injectTelegramWorkerProxy, injectTelegramExtendedPins, injectTelegramMediaCache, injectFolderUnread, injectTelegramForward, injectTelegramComposer, injectTelegramViewerDownload, injectTelegramNotifications];
+    const ASSET_TRANSFORMS = [injectTelegramWorkerProxy, injectTelegramExtendedPins, injectFolderUnread, injectTelegramForward, injectTelegramViewerDownload, injectTelegramNotifications, injectTelegramUi];
     function makeTelegramHandler(protocol) {
         return async (request) => {
             const url = request.url;
@@ -277,7 +313,7 @@ function createWindow(state, onTelegramLink, options = {}) {
             nodeIntegration: false,
             sandbox: true,
             spellcheck: false,
-            backgroundThrottling: false,
+            backgroundThrottling: true,
         },
     });
     if (mobileReference) {
@@ -339,9 +375,9 @@ function createWindow(state, onTelegramLink, options = {}) {
         injectPromise = (async () => {
             // Keep ordering deterministic and avoid piling many executeJavaScript
             // calls onto WebContents while a load is still settling.
-            const { NOTIF_INTERCEPT_JS, EXTERNAL_JS, AUDIO_JS, UI_JS } = getScripts();
+            const { NOTIF_INTERCEPT_JS, EXTERNAL_JS, UI_JS } = getScripts();
             const settings = loadSettings();
-            const allScripts = [NOTIF_INTERCEPT_JS, EXTERNAL_JS, AUDIO_JS, UI_JS, ...loadFeatureScripts(settings), ...loadAddonScripts()];
+            const allScripts = [NOTIF_INTERCEPT_JS, EXTERNAL_JS, UI_JS, ...loadFeatureScripts(settings), ...loadAddonScripts()];
             for (const script of allScripts) {
                 if (!mainWindow || mainWindow.isDestroyed()) break;
                 try { await mainWindow.webContents.executeJavaScript(script); }
@@ -351,7 +387,23 @@ function createWindow(state, onTelegramLink, options = {}) {
         return injectPromise;
     };
 
+    async function verifyWebUpdate(attempt) {
+        for (let i = 0; i < 30 && attempt === fetchTelegramAsset.trial(); i++) {
+            if (forceQuit || !getWindow()) return;
+            const version = await mainWindow.webContents.executeJavaScript(
+                'window.__twdTelegramRuntime?.getGlobal?.() && window.__twdWebVersion'
+            ).catch(() => null);
+            if (version === attempt.update.version) {
+                await fetchTelegramAsset.confirm(attempt);
+                return;
+            }
+            await delay(1000);
+        }
+        if (attempt === fetchTelegramAsset.trial() && fetchTelegramAsset.rollback()) scheduleFallbackReload();
+    }
     mainWindow.webContents.on('did-finish-load', () => {
+        const trial = fetchTelegramAsset.trial();
+        if (trial) void verifyWebUpdate(trial).catch(e => console.warn('[TWD-WEB] Cannot save revision:', e.message));
         const s = loadSettings();
         if (s.devtools_enabled) mainWindow.webContents.openDevTools();
         void injectAll();
@@ -554,6 +606,7 @@ function createWindow(state, onTelegramLink, options = {}) {
     };
 
     mainWindow.webContents.on('will-navigate', (e, url) => {
+        if (isWebAUrl(url, 'https:') && new URL(url).searchParams.has('__twd_web_update')) fetchTelegramAsset.accept();
         if (isKVersionUrl(url)) { forceAVersion(e); return; }
         if (url.startsWith('blob:')) { e.preventDefault(); return; }
         if (!isTrustedMainUrl(url)) {
@@ -580,6 +633,7 @@ function createWindow(state, onTelegramLink, options = {}) {
     const rendererRecoveries = [];
     mainWindow.webContents.on('render-process-gone', (_event, details) => {
         if (forceQuit || !mainWindow || mainWindow.isDestroyed()) return;
+        fetchTelegramAsset.rollback();
         const now = Date.now();
         while (rendererRecoveries.length && now - rendererRecoveries[0] > 60000) rendererRecoveries.shift();
         if (rendererRecoveries.length >= 3) {
@@ -597,6 +651,7 @@ function createWindow(state, onTelegramLink, options = {}) {
     let loadRetryDelay = 0, loadRetryTimer = null;
     mainWindow.webContents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
         if (!isMainFrame || code === -3 || forceQuit || !mainWindow || mainWindow.isDestroyed()) return;
+        fetchTelegramAsset.rollback();
         loadRetryDelay = Math.min(60000, loadRetryDelay ? loadRetryDelay * 2 : 5000);
         clearTimeout(loadRetryTimer);
         console.warn(`[WINDOW] Telegram load failed (${code} ${description}); retrying in ${loadRetryDelay / 1000}s`);
@@ -628,15 +683,7 @@ function createWindow(state, onTelegramLink, options = {}) {
         mainWindow.show();
         mainWindow.focus();
     });
-    // Windows may create the taskbar button after Electron emits show or restore.
-    let badgeTimer;
-    const reapplyBadge = () => {
-        clearTimeout(badgeTimer);
-        badgeTimer = setTimeout(() => {
-            if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || state.lastNotificationCount === null) return;
-            try { app.setBadgeCount(state.lastNotificationCount); } catch (_) {}
-        }, 220);
-    };
+    state.setTaskbarBadge = createTaskbarBadge(mainWindow, require('electron'));
 
     // Chromium can occasionally keep a valid, fully rendered DOM while the Windows
     // compositor surface stays blank after a renderer reload. Force a few full paints
@@ -655,13 +702,12 @@ function createWindow(state, onTelegramLink, options = {}) {
         repaintTimers.push(setTimeout(repaint, 220));
     }
 
-    mainWindow.on('show', () => { reapplyBadge(); wakeTelegramForeground(); repaintWindowSurface(); emitWindowState(); });
-    mainWindow.on('restore', () => { reapplyBadge(); wakeTelegramForeground(); repaintWindowSurface(); emitWindowState(); });
-    mainWindow.on('focus', reapplyBadge);
+    mainWindow.on('show', () => { wakeTelegramForeground(); repaintWindowSurface(); emitWindowState(); });
+    mainWindow.on('restore', () => { wakeTelegramForeground(); repaintWindowSurface(); emitWindowState(); });
     mainWindow.on('minimize', emitWindowState);
 
-    // TG's column layout caches window width via ResizeObserver and won't recompute after a
-    // monitor change or mid-transition reload (chat stays narrow); a synthetic resize event doesn't trigger it, but nudging zoom by 0.001 does (no visible jump, unlike resizing the frame).
+    // A reload mid-transition can leave the column width stale. Limit the
+    // extra layout pass to startup. A monitor move already resizes the list.
     let _nudging = false;
     function nudgeRelayout() {
         if (_nudging || !mainWindow || mainWindow.isDestroyed()) return;
@@ -678,14 +724,6 @@ function createWindow(state, onTelegramLink, options = {}) {
             }, 50);
         } catch (e) { _nudging = false; }
     }
-    let _lastDisplayId = null;
-    try { _lastDisplayId = screen.getDisplayMatching(mainWindow.getBounds()).id; } catch (e) {}
-    mainWindow.on('moved', () => {
-        try {
-            const d = screen.getDisplayMatching(mainWindow.getBounds());
-            if (d && d.id !== _lastDisplayId) { _lastDisplayId = d.id; nudgeRelayout(); }
-        } catch (e) {}
-    });
     mainWindow.webContents.on('did-finish-load', () => {
         repaintWindowSurface();
         setTimeout(nudgeRelayout, 500);
@@ -705,7 +743,7 @@ function createWindow(state, onTelegramLink, options = {}) {
         }
     });
     mainWindow.on('closed', () => {
-        clearTimeout(badgeTimer);
+        delete state.setTaskbarBadge;
         mainWindow = null;
         // The notification popup is another BrowserWindow, so relying on
         // window-all-closed can leave the process/tray alive after the main window is

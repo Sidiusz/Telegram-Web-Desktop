@@ -40,8 +40,3 @@ function captureWidgetTpl(){
         }catch(e){}
     }
 }
-
-function setupNativeWidgetCapture(){
-    captureWidgetTpl();
-    setInterval(function(){ try{ captureWidgetTpl(); }catch(e){} },500);
-}

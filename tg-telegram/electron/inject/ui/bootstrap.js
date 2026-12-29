@@ -13,19 +13,19 @@ async function loadTrayBaseImage(){
         im.src=dataURL;
     });
 }
-function makeTrayPng(count){
-    if(!_trayBaseImg)return null;
+function makeTrayPng(count,overlay=false){
+    if(!overlay&&!_trayBaseImg)return null;
     try{
         var label=count>99?'99+':String(count);
         var S=64, c=document.createElement('canvas'); c.width=S; c.height=S;
         var x=c.getContext('2d');
-        x.drawImage(_trayBaseImg,0,0,S,S);
+        if(!overlay)x.drawImage(_trayBaseImg,0,0,S,S);
         // Бейдж: круг радиусом ~30% иконки, прижат к правому-нижнему углу.
-        var r=Math.round(S*0.30), cx=S-r-1, cy=S-r-1;
+        var r=overlay?30:Math.round(S*0.30), cx=overlay?32:S-r-1, cy=cx;
         x.beginPath(); x.arc(cx,cy,r+2,0,Math.PI*2); x.fillStyle='rgba(0,0,0,.55)'; x.fill();  // тонкая тёмная окантовка
-        x.beginPath(); x.arc(cx,cy,r,0,Math.PI*2); x.fillStyle='#6B6B6B'; x.fill();   // серый, как нативный бейдж Electron
+        x.beginPath(); x.arc(cx,cy,r,0,Math.PI*2); x.fillStyle=overlay?'#168acd':'#6B6B6B'; x.fill();
         x.fillStyle='#fff'; x.textAlign='center'; x.textBaseline='middle';
-        x.font='900 '+(label.length>=3?16:24)+'px "Arial Black",Arial,sans-serif';
+        x.font='900 '+(overlay?(label.length>=3?25:38):(label.length>=3?16:24))+'px "Arial Black",Arial,sans-serif';
         x.fillText(label,cx,cy+1);
         return c.toDataURL('image/png');
     }catch(e){return null;}
@@ -35,21 +35,29 @@ function waitBody(cb){const run=()=>{try{cb();}catch(e){console.error('[TWD-UI] 
 
 function installUnchangedEditNoticeFilter(){
     if(window.__twdUnchangedEditNoticeFilter)return;window.__twdUnchangedEditNoticeFilter=true;
-    const removeNotice=(node)=>{
-        if(!node)return;
-        const text=String(node.textContent||'').replace(/\s+/g,' ').trim();
+    const selector='[role="alert"],[class*="Notification"],[class*="notification"],[class*="Toast"],[class*="toast"]';
+    const removeNotice=(notice)=>{
+        if(!notice?.isConnected)return;
+        const text=String(notice.textContent||'').replace(/\s+/g,' ').trim();
         if(!text.includes('Сообщение не изменено')||!text.includes('Новое содержание совпадает с текущим'))return;
-        const notice=node.closest&&node.closest('[role="alert"],[class*="Notification"],[class*="notification"],[class*="Toast"],[class*="toast"]');
-        if(notice)notice.remove();
+        notice.remove();
     };
-    const observer=new MutationObserver((records)=>records.forEach((record)=>{
-        if(record.type==='characterData')removeNotice(record.target.parentElement);
-        else record.addedNodes.forEach((node)=>{
-            if(node.nodeType!==1)return;
-            removeNotice(node);
-            if(node.isConnected)node.querySelectorAll('[role="alert"],[class*="Notification"],[class*="notification"],[class*="Toast"],[class*="toast"]').forEach(removeNotice);
-        });
-    }));
+    const observer=new MutationObserver(records=>{
+        const notices=new Set();
+        for(const record of records){
+            const host=record.type==='characterData'?record.target.parentElement:record.target;
+            const notice=host?.closest?.(selector);
+            if(notice)notices.add(notice);
+            for(const node of record.addedNodes){
+                if(node.nodeType!==1||!node.isConnected)continue;
+                if(node.matches(selector))notices.add(node);
+                if(node.childElementCount)node.querySelectorAll(selector).forEach(el=>notices.add(el));
+            }
+        }
+        for(const notice of notices){
+            if(!notice.querySelector(selector))removeNotice(notice);
+        }
+    });
     observer.observe(document.body,{childList:true,subtree:true,characterData:true});
 }
 waitBody(installUnchangedEditNoticeFilter);
@@ -120,7 +128,13 @@ function installAtomicQrReveal(){
         };
         boundObserver=new MutationObserver(sync);boundObserver.observe(qr,{childList:true,subtree:true}); sync();
     };
-    new MutationObserver(bind).observe(document.documentElement,{childList:true,subtree:true}); bind();
+    new MutationObserver(records=>{
+        if(bound&&!bound.isConnected){boundObserver.disconnect();bound=null;seq++;}
+        if(bound)return;
+        for(const m of records)for(const n of m.addedNodes){
+            if(n.nodeType===1&&(n.matches('.qr-container')||n.querySelector('.qr-container'))){bind();return;}
+        }
+    }).observe(document.documentElement,{childList:true,subtree:true}); bind();
 }
 
 // Older builds let the service worker cache a patched worker copy per launch; drop them.
@@ -135,6 +149,12 @@ waitBody(()=>{
     installAtomicQrReveal();
     installStartupThemeSync();
     installProxyStallRecovery();
+    const checkWebVersion=()=>{
+        const rt=window.__twdTelegramRuntime;
+        if(!rt?.getGlobal?.()?.isAppUpdateAvailable)rt?.getActions?.()?.checkAppVersion?.();
+    };
+    setTimeout(checkWebVersion,30000);
+    window.addEventListener('online',checkWebVersion);
     tryInject();
     new MutationObserver(tryInject).observe(document.body,{childList:true,subtree:false});
     
@@ -149,13 +169,17 @@ waitBody(()=>{
     };
     const _runUiInject=()=>{
         if(window.__twdVisualActive===false)return;
-        injectMenu();injectSettingsRows();
+        captureWidgetTpl();injectMenu();injectSettingsRows();
     };
     const _stObs=new MutationObserver((mutations)=>{
         if(window.__twdVisualActive===false||_injT)return;
         let relevant=false;
         for(const m of mutations){
-            for(const node of m.addedNodes){if(_injectionNodeRelevant(node)){relevant=true;break;}}
+            // Our settings rows refresh textContent, which also emits childList.
+            // Only newly mounted elements can supply a native widget template.
+            for(const node of m.addedNodes){
+                if(node.nodeType===1&&(_injectionNodeRelevant(node)||node.closest('#Settings'))){relevant=true;break;}
+            }
             if(relevant)break;
         }
         if(!relevant)return;
@@ -169,13 +193,18 @@ waitBody(()=>{
     },15000);
     window.addEventListener('__twd_window_state',(e)=>{if(e.detail&&e.detail.active){tryInject();_runUiInject();}});
 
-    setupNativeWidgetCapture();
+    captureWidgetTpl();
 
     // «Что нового» — один раз на новую версию (ждём, пока UI прогрузится).
     setTimeout(()=>{ try{ showWhatsNewIfNeeded(); }catch(e){} },2500);
 });
 
 waitBody(function installUnreadBadge(){
+    function unreadTotal(state){
+        if(!state)return 0;
+        const reactions=state.unreadReactionsCount??state.unreadReactions?.length??0;
+        return (state.unreadCount||0)+reactions;
+    }
     function nativeUnreadCount(g){
         if(!g||!g.chats||!g.chats.listIds||!g.chats.listIds.active||!g.messages||!g.messages.byChatId)return null;
         var now=Math.floor(Date.now()/1000);
@@ -191,14 +220,16 @@ waitBody(function installUnreadBadge(){
                 // remain effective. This is intentionally separate from the parent dialog badge,
                 // which uses threadsById[-1].readState and must not be overwritten by this sum.
                 var topics=g.chats.topicsInfoById?.[id];
-                var topicIds=topics?.listedTopicIds?.length?topics.listedTopicIds:Object.keys(threads);
+                // A newly active topic can have a read state before it is paged
+                // into listedTopicIds. Count each known thread once.
+                var topicIds=Object.keys(threads);
                 for(var topicId of topicIds){
                     if(String(topicId)==='-1')continue;
                     if((topics?.topicsById?.[topicId]?.notifySettings?.mutedUntil??mutedUntil)>now)continue;
-                    count+=threads[topicId]?.readState?.unreadCount||0;
+                    count+=unreadTotal(threads[topicId]?.readState);
                 }
             }else if(mutedUntil<=now){
-                count+=threads['-1']?.readState?.unreadCount||0;
+                count+=unreadTotal(threads['-1']?.readState);
             }
         }
         return count;
@@ -225,9 +256,19 @@ waitBody(function installUnreadBadge(){
         for(var k in byPid)count+=byPid[k];              // сумма непрочитанных (раз на чат)
         return count;
     }
-    let lastBadgeCount=-1, pendingChange=null, publishing=false;
+    let lastBadgeCount=-1, pendingChange=null, publishing=false, queued=false, timer, scheduled=false;
+    function schedule(){
+        if(publishing){queued=true;return;}
+        if(scheduled)return;
+        scheduled=true;
+        // Hidden windows can defer timers for a minute. State commits already
+        // run in the message pipeline, so consume their final snapshot directly.
+        const run=()=>{scheduled=false;syncUnreadBadge();};
+        if(window.__twdVisualActive===true&&!document.hidden)setTimeout(run,100);
+        else queueMicrotask(run);
+    }
     async function syncUnreadBadge(){
-        if(publishing)return;
+        if(publishing){queued=true;return;}
         var nat=nativeUnreadCount(tgRuntime.getGlobal()), fromState=(nat!==null);
         var count = fromState ? nat : domUnreadCount();
         if(count===lastBadgeCount){pendingChange=null;return;}
@@ -235,15 +276,27 @@ waitBody(function installUnreadBadge(){
         // перерисовке чат-листа (иконки .icon-muted на кадр пропадают → мьюченные
         // чаты влетают в счёт → всплеск 99+). Любое изменение подтверждаем одним
         // повтором: разовый кадр-выброс не доживает до второго тика и не показывается.
-        if(!fromState&&lastBadgeCount>=0&&pendingChange!==count){pendingChange=count;return;}
+        if(!fromState&&lastBadgeCount>=0&&pendingChange!==count){pendingChange=count;setTimeout(schedule,350);return;}
         publishing=true;
         try{
             if(count>0)await loadTrayBaseImage();
-            var result=await INV('set_notifications_count',{count,dataURL:count>0?makeTrayPng(count):null});
+            var result=await INV('set_notifications_count',{count,dataURL:count>0?makeTrayPng(count):null,overlay:count>0?makeTrayPng(count,true):null});
             if(result?.ok){lastBadgeCount=count;pendingChange=null;}
-        }catch(_){}finally{publishing=false;}
+        }catch(_){}finally{
+            publishing=false;
+            if(queued){queued=false;schedule();}
+            else if(count!==lastBadgeCount&&!timer)timer=setTimeout(()=>{timer=null;syncUnreadBadge();},2000);
+        }
     }
-    setInterval(syncUnreadBadge,2000);
+    window.__twdUnreadChanged=(prev,next)=>{
+        if(prev?.messages?.byChatId!==next?.messages?.byChatId||prev?.chats!==next?.chats||
+            prev?.settings?.notifyDefaults!==next?.settings?.notifyDefaults)schedule();
+    };
+    window.addEventListener('__twd_window_state',schedule);
+    window.addEventListener('__twd_notification_received',schedule);
+    schedule();
+    // Muting can expire without a state change. Also covers older Web A builds.
+    setInterval(syncUnreadBadge,15000);
 });
 
 // ── Drag-n-drop: блокируем переключение чатов при перетаскивании файла ───────
@@ -594,6 +647,13 @@ window.__tgNotif=(function(){
     function setPrivacyCfg(s){
         if(!s)return;
         privacyCfg=s;
+        if(!s.privacy_no_read_receipts&&!s.privacy_no_read_force_on?.length){
+            badgeObserver?.disconnect();badgeObserver=null;
+            unreadKeep.clear();
+            document.querySelectorAll('._twd-unread-keep_').forEach(node=>node.remove());
+            return;
+        }
+        bindBadgeObserver();
         restoreUnreadBadges();
     }
     function refreshPrivacyCfg(){
@@ -686,6 +746,7 @@ window.__tgNotif=(function(){
         });
     }
     function bindBadgeObserver(){
+        if(!privacyCfg?.privacy_no_read_receipts&&!privacyCfg?.privacy_no_read_force_on?.length)return;
         var list=document.querySelector('#LeftColumn .chat-list,#LeftColumn');
         if(!list){setTimeout(bindBadgeObserver,250);return;}
         if(badgeObserver)return;
@@ -694,7 +755,6 @@ window.__tgNotif=(function(){
         restoreUnreadBadges();
     }
     refreshPrivacyCfg();
-    bindBadgeObserver();
     window.__twdExtendedPinsLimit=function(limit){try{toast(String(T('twd_extended_pins_limit')).replace('{limit}',String(limit||'')),'icon-close');}catch(_){}};
 
     function closeMenu(){
@@ -981,6 +1041,7 @@ window.__tgMarkAllRead=function(){
     // payload {title,body,icon,chatId,messageId,isSilent}.
     function handleTgNotif(p){
         if(!p)return;
+        window.dispatchEvent(new Event('__twd_notification_received'));
         var pid = p.chatId!=null ? String(p.chatId) : '';
         if(pid && String(pid)===String(currentPeer()) && document.hasFocus())return; // открытый чат в фокусе
         var title=(p.title||'').trim()||'Telegram';
@@ -999,40 +1060,5 @@ window.__tgMarkAllRead=function(){
     // Регистрируем приёмник и забираем то, что накопилось до старта UI_JS.
     window.__tgOnNotif = handleTgNotif;
     try{ (window.__tgNotifQueue||[]).splice(0).forEach(handleTgNotif); }catch(e){}
-})();
-// ──────────────────────────────────────────────────────────────────────────
-
-// Moving the window to a screen of another height resizes the message list without a scroll event.
-// Web A keeps scrollHeight-scrollTop from its last scroll and aims new messages with it, so they land
-// off by the height difference. A synthetic scroll after each resize makes it re-read the offset.
-(function syncScrollOffsetOnResize(){
-    var BOTTOM_EPS=4, state=new WeakMap(), seen=new WeakSet(), queued=false;
-    function gapOf(el){ return el.scrollHeight-el.scrollTop-el.clientHeight; }
-    document.addEventListener('scroll',function(e){
-        var el=e.target, st=el&&state.get(el);
-        if(st) st.gap=gapOf(el);
-    },true);
-    var ro=new ResizeObserver(function(entries){
-        entries.forEach(function(e){
-            var el=e.target, st=state.get(el), h=el.clientHeight;
-            if(!st||st.h===h) { if(st) st.h=h; return; }
-            var wasAtBottom=st.gap<=BOTTOM_EPS;
-            st.h=h;
-            if(wasAtBottom && gapOf(el)>BOTTOM_EPS) el.scrollTop=el.scrollHeight-el.clientHeight;
-            else el.dispatchEvent(new Event('scroll'));
-        });
-    });
-    function bind(){
-        queued=false;
-        document.querySelectorAll('#MiddleColumn .MessageList').forEach(function(el){
-            if(seen.has(el)) return;
-            seen.add(el);
-            state.set(el,{h:el.clientHeight,gap:gapOf(el)});
-            ro.observe(el);
-        });
-    }
-    new MutationObserver(function(){ if(!queued){ queued=true; requestAnimationFrame(bind); } })
-        .observe(document.documentElement,{childList:true,subtree:true});
-    bind();
 })();
 // ──────────────────────────────────────────────────────────────────────────

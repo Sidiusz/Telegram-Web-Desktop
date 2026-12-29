@@ -61,7 +61,6 @@ let state = {
     downloads: [],
     downloadCounter: 0,
     settings: null,
-    lastNotificationCount: null,
 };
 
 function initState() {
@@ -293,25 +292,27 @@ function registerIpc(getWindow) {
     // Renderer only needs presentation/binding metadata. Do not expose absolute
     // local paths or source URLs from the desktop filesystem to the Telegram page.
     // Thousands of records: stat them off the main thread instead of one sync call each.
-    handle('get_downloads', () => Promise.all(state.downloads.map(async d => {
-        const stat = d.path ? await fs.promises.stat(d.path).catch(() => null) : null;
-        const exists = !!stat;
-        let recv = Number.isSafeInteger(d.recv) && d.recv >= 0 ? d.recv : 0;
-        let total = Number.isSafeInteger(d.total) && d.total >= 0 ? d.total : 0;
-        // Backfill old completed records created before byte counts were persisted.
-        if (exists && d.status === 'completed' && !total) total = Math.max(0, Number(stat.size) || 0);
-        if (d.status === 'completed' && total && !recv) recv = total;
-        return {
-            id: d.id,
-            filename: d.filename,
-            status: d.status,
-            recv,
-            total,
-            mid: d.mid,
-            peerId: d.peerId,
-            exists,
-        };
-    })));
+    handle('get_downloads', (event, { peerId } = {}) => Promise.all(state.downloads
+        .filter(d => peerId == null || String(d.peerId) === String(peerId))
+        .map(async d => {
+            const stat = d.path ? await fs.promises.stat(d.path).catch(() => null) : null;
+            const exists = !!stat;
+            let recv = Number.isSafeInteger(d.recv) && d.recv >= 0 ? d.recv : 0;
+            let total = Number.isSafeInteger(d.total) && d.total >= 0 ? d.total : 0;
+            // Backfill old completed records created before byte counts were persisted.
+            if (exists && d.status === 'completed' && !total) total = Math.max(0, Number(stat.size) || 0);
+            if (d.status === 'completed' && total && !recv) recv = total;
+            return {
+                id: d.id,
+                filename: d.filename,
+                status: d.status,
+                recv,
+                total,
+                mid: d.mid,
+                peerId: d.peerId,
+                exists,
+            };
+        })));
 
     // Bind a download to a message (to restore status after restart).
     handle('bind_download', (e, { id, mid, peerId } = {}) => {
@@ -753,16 +754,16 @@ function registerIpc(getWindow) {
     // Base tray logo (PNG data URL) so the renderer can composite logo + badge.
     handle('get_tray_base', () => getTrayBaseDataURL());
 
-    handle('set_notifications_count', (e, { count, dataURL } = {}) => {
+    handle('set_notifications_count', (e, { count, dataURL, overlay } = {}) => {
         const parsed = Number.parseInt(count, 10);
         const n = Number.isFinite(parsed) ? Math.max(0, Math.min(9999, parsed)) : 0;
-        state.lastNotificationCount = n;
-        // Electron's native taskbar badge (self-drawn, no "attention" flash). On cold start/
-        // restore-from-tray the button doesn't exist yet — window.cjs reapplies it on show/restore.
+        const taskbarUpdated = state.setTaskbarBadge(n, overlay);
         const validImage = !n || (typeof dataURL === 'string' && dataURL.length <= 1024 * 1024 && /^data:image\/png;base64,/i.test(dataURL));
         const trayUpdated = validImage && updateTrayBadge(n, dataURL);
-        try { app.setBadgeCount(n); } catch (e) {}
-        return { ok: trayUpdated };
+        if (process.env.TWD_SMOKE_HIDDEN === '1' && taskbarUpdated && trayUpdated) {
+            console.log('[TWD-BADGE] applied ' + n);
+        }
+        return { ok: trayUpdated && taskbarUpdated, taskbarUpdated, trayUpdated };
     });
 
 }

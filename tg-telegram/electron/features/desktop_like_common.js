@@ -5,12 +5,10 @@
     if (window.__twdDesktopLikeRuntimeStarted) return;
     window.__twdDesktopLikeRuntimeStarted = true;
     var PARTNER_TTL_MS = 90 * 1000, MY_TTL_MS = 30 * 1000;
-    var _partnerCache = {};
+    var _partnerCache = new Map();
     var _myAvatar = { src: '', expires: 0 };
     var _mySrcMenu = '';
-    var _lastPeerId = '';
     var _myPeerId = '';
-    var _switchGrace = 0;
 
     function getCurrentPeerId() {
         var el = document.querySelector('.MiddleHeader .ChatInfo .Avatar[data-peer-id]');
@@ -46,15 +44,20 @@
     }
     function findPartnerSrc(peerId) {
         if (!peerId) return '';
-        var now = Date.now(), entry = _partnerCache[peerId];
+        var now = Date.now(), entry = _partnerCache.get(peerId);
         // Prefer the header's current picture: Telegram revokes a replaced avatar's blob URL.
         var img = document.querySelector('.MiddleHeader .ChatInfo .Avatar[data-peer-id="' + peerId + '"] img:is(.Avatar__media,.avatar-media)');
         if (img && img.src && (img.src.startsWith('blob:') || img.src.startsWith('data:'))) {
-            _partnerCache[peerId] = { src: img.src, expires: now + PARTNER_TTL_MS };
+            if (!entry) {
+                _partnerCache.forEach(function(item, key) {
+                    if (item.expires <= now) _partnerCache.delete(key);
+                });
+            }
+            _partnerCache.set(peerId, { src: img.src, expires: now + PARTNER_TTL_MS });
             return img.src;
         }
         if (entry && entry.expires > now) return entry.src;
-        if (entry) delete _partnerCache[peerId];
+        if (entry) _partnerCache.delete(peerId);
         return '';
     }
     function _inject(msg, src) {
@@ -77,30 +80,27 @@
         var list = document.querySelector('#MiddleColumn .MessageList');
         return !!list && !list.classList.contains('no-avatars');
     }
-    function injectAvatars() {
-        var list = document.querySelector('#MiddleColumn .MessageList');
-        if (!list) return;
-        // Hash-gated, not .no-avatars — that class flickers on re-renders and wiped avatars mid-frame.
-        var priv = hashIsPrivate();
-        if (!priv && !isGroupChat()) {
-            list.querySelectorAll('.custom-message-avatar').forEach(function (el) { el.remove(); });
-            return;
+    var avatarState = '';
+    function injectAvatars(list, rows) {
+        var priv = hashIsPrivate(), own = priv || isGroupChat();
+        var mySrc = own ? findMySrc() : '';
+        var peer = priv && getCurrentPeerId();
+        var partner = peer && peer === (location.hash.match(/#(-?\d+)/) || [])[1] ? findPartnerSrc(peer) : '';
+        // A newly available header picture also belongs on previously rendered rows.
+        var state = JSON.stringify([own, priv, peer, mySrc, partner]);
+        if (state !== avatarState) {
+            avatarState = state;
+            rows = list.querySelectorAll('.Message');
         }
-        var mySrc = findMySrc();
-        if (mySrc) {
-            list.querySelectorAll('.Message.own:not(.last-in-group) .custom-message-avatar').forEach(function (el) { el.remove(); });
-            list.querySelectorAll('.Message.own.last-in-group').forEach(function (msg) { _inject(msg, mySrc); });
-        }
-        if (!priv) return;   // groups: only own avatar; others render native
-        // Only set the partner avatar once header and hash agree on the peer; otherwise wait for the next pass to avoid flicker.
-        var peerId = getCurrentPeerId();
-        var hashPeer = (location.hash || '').match(/#(-?\d+)/);
-        hashPeer = hashPeer ? hashPeer[1] : '';
-        if (peerId && peerId === hashPeer) {
-            var partnerSrc = findPartnerSrc(peerId);
-            list.querySelectorAll('.Message:not(.own):not(.last-in-group) .custom-message-avatar').forEach(function (el) { el.remove(); });
-            if (partnerSrc) list.querySelectorAll('.Message:not(.own).last-in-group').forEach(function (msg) { _inject(msg, partnerSrc); });
-        }
+        rows.forEach(function (msg) {
+            var mine = msg.classList.contains('own');
+            if (!own || (!mine && !priv) || !msg.classList.contains('last-in-group')) {
+                msg.querySelector('.custom-message-avatar')?.remove();
+                return;
+            }
+            var src = mine ? mySrc : partner;
+            if (src) _inject(msg, src);
+        });
     }
     // Synchronous hash check — waiting on .no-avatars in the DOM lags and makes bubbles jump.
     function hashIsPrivate() {
@@ -125,8 +125,8 @@
         + ' in="shadowBlurOuter1"/></filter></defs><g fill="none" fill-rule="evenodd">'
         + '<path d="' + APPENDIX_D + '" fill="#000" filter="url(#messageAppendix)"/>'
         + '<path d="' + APPENDIX_D + '" fill="#EEFFDE" class="corner"/></g></svg>';
-    function ensureOwnMediaAppendix() {
-        document.querySelectorAll('#MiddleColumn .Message.own.last-in-group:not(.is-album) .message-content.media').forEach(function (mc) {
+    function ensureOwnMediaAppendix(root) {
+        root.querySelectorAll('#MiddleColumn .Message.own.last-in-group:not(.is-album) .message-content.media').forEach(function (mc) {
             if (mc.classList.contains('has-appendix')) return;   // TG drew its own
             if (mc.querySelector('.svg-appendix')) { mc.setAttribute('data-tgdl-appendix', ''); return; }
             mc.insertAdjacentHTML('beforeend', APPENDIX_SVG);
@@ -155,6 +155,7 @@
     // In an album the bottom-left corner belongs to the last item, not the first.
     function _bottomLeftMedia(mc) {
         var list = mc.querySelectorAll('.full-media, .media-inner img, .media-inner video');
+        if (list.length <= 1) return list[0];
         var r = mc.getBoundingClientRect(), best = null, bestBottom = -Infinity;
         for (var i = 0; i < list.length; i++) {
             var b = list[i].getBoundingClientRect();
@@ -166,8 +167,8 @@
     // Own tail is flipped left, but TG sampled its color from the bubble's bottom-RIGHT
     // pixel. Recolor from the true bottom-LEFT corner (matches black letterbox bars, not
     // the gray photo). Cached per src; reasserted when TG re-renders the appendix.
-    function recolorAppendixes() {
-        document.querySelectorAll('#MiddleColumn .Message.own .message-content.media[data-has-custom-appendix],'
+    function recolorAppendixes(root) {
+        root.querySelectorAll('#MiddleColumn .Message.own .message-content.media[data-has-custom-appendix],'
             + '#MiddleColumn .Message.own .message-content.media[data-tgdl-appendix]').forEach(function (mc) {
             var app = mc.querySelector('.svg-appendix');
             var corner = app && app.querySelector('.corner');
@@ -202,21 +203,12 @@
             if (v > m.width - 200) v = 0;   // full-screen overlay (narrow layout): leave TG alone
         }
         document.documentElement.style.setProperty('--tgdl-rc', v + 'px');
-        measureAvail();
-    }
-    // Width a bubble may occupy inside the (now possibly narrower) list.
-    function measureAvail(){
-        var cont = document.querySelector('#MiddleColumn .MessageList .messages-container');
-        if (!cont) return;
-        var cs = getComputedStyle(cont);
-        var av = cont.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) - 44;
-        if (av > 40) document.documentElement.style.setProperty('--tgdl-avail', Math.round(av) + 'px');
     }
     var _rcTicks = 0, _rcRaf = 0, _rcOpen = null;
     // Follow the panel while it slides so widths don't snap a frame late.
     function rcFollow(){
         if (window.__twdVisualActive === false) return;
-        _rcTicks = 40;
+        _rcTicks = 1;
         if (_rcRaf) return;
         _rcRaf = requestAnimationFrame(function step(){
             if (window.__twdVisualActive === false) { _rcTicks = 0; _rcRaf = 0; return; }
@@ -230,27 +222,76 @@
             const open = (main && main.classList.contains('right-column-open')) || document.body.classList.contains('right-column-open') || document.documentElement.classList.contains('right-column-open');
             document.documentElement.classList.toggle('_tg_right_open', !!open);
             if(main) main.classList.toggle('_tg_right_open', !!open);
-            if (open !== _rcOpen) { _rcOpen = open; rcFollow(); } else { measureRc(); }
+            if (open !== _rcOpen) { _rcOpen = open; rcFollow(); }
         }catch(e){}
     }
+    document.addEventListener('transitionrun',function(e){
+        if(!e.target.matches?.('#RightColumn,#MiddleColumn')||e.propertyName!=='transform')return;
+        rcFollow();
+        _rcTicks=40;
+    },true);
+    document.addEventListener('transitionend',function(e){
+        if(e.target.matches?.('#RightColumn,#MiddleColumn'))rcFollow();
+    },true);
     var _msgRaf = 0, _observedList = null;
-    var _messageObserver = new MutationObserver(function(){ scheduleMessageRefresh(); });
+    var dirtyRows = new Set(), fullRefresh = false;
+    function queueRow(row) {
+        if (!row || fullRefresh || window.__twdVisualActive === false) return;
+        dirtyRows.add(row);
+        scheduleMessageRefresh(false);
+    }
+    var _messageObserver = new MutationObserver(function(records) {
+        if (fullRefresh || window.__twdVisualActive === false) return;
+        for (var record of records) {
+            var target = record.target;
+            if (record.type === 'attributes' && target === _observedList) {
+                scheduleMessageRefresh();
+                return;
+            }
+            var row = target.closest('.Message');
+            if (row) {
+                queueRow(row);
+            } else {
+                record.addedNodes.forEach(function(node) {
+                    if (node.nodeType !== 1) return;
+                    if (node.matches('.Message')) queueRow(node);
+                    else node.querySelectorAll('.Message').forEach(queueRow);
+                });
+            }
+        }
+    });
     var _layoutMain = null;
     var _layoutObserver = new MutationObserver(function(){ if(window.__twdVisualActive!==false)syncRightColumn(); });
     function refreshMessages(){
-        if(window.__twdVisualActive===false)return;
-        try{ensureStyles();}catch(_){}
-        applyPrivateClass();injectAvatars();ensureOwnMediaAppendix();recolorAppendixes();
+        var list = _observedList;
+        var full = fullRefresh;
+        fullRefresh = false;
+        var rows = Array.from(dirtyRows).filter(function(row){return list?.contains(row);});
+        dirtyRows.clear();
+        if(window.__twdVisualActive===false || !list?.isConnected)return;
+        if (full) {
+            try{ensureStyles();}catch(_){}
+            applyPrivateClass();
+            rows = list.querySelectorAll('.Message');
+        }
+        injectAvatars(list, rows);
+        // Complete all DOM writes before reading media geometry.
+        var roots = full ? [list] : rows.filter(function(row){return row.classList.contains('own');});
+        roots.forEach(ensureOwnMediaAppendix);
+        roots.forEach(recolorAppendixes);
     }
-    function scheduleMessageRefresh(){
-        if(window.__twdVisualActive===false||_msgRaf)return;
+    function scheduleMessageRefresh(full){
+        if(window.__twdVisualActive===false)return;
+        if(full !== false)fullRefresh = true;
+        if(_msgRaf)return;
         _msgRaf=requestAnimationFrame(function(){_msgRaf=0;refreshMessages();});
     }
     function bindMessageObserver(){
         var list=document.querySelector('#MiddleColumn .MessageList');
         if(list===_observedList)return;
+        dirtyRows.clear();
         _messageObserver.disconnect();_observedList=list||null;
-        if(list)_messageObserver.observe(list,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
+        if(list)_messageObserver.observe(list,{childList:true,subtree:true,attributes:true,attributeFilter:['class','src']});
         scheduleMessageRefresh();
     }
     function bindLayoutObserver(){
@@ -261,11 +302,16 @@
         if(document.body)_layoutObserver.observe(document.body,{attributes:true,attributeFilter:['class']});
         if(main)_layoutObserver.observe(main,{attributes:true,attributeFilter:['class']});
     }
-    function onMediaReady(e){var t=e&&e.target;if(t&&t.closest&&t.closest('#MiddleColumn'))scheduleMessageRefresh();}
+    function onMediaReady(e){
+        var t=e.target;
+        if(!t?.closest || t.closest('.custom-message-avatar'))return;
+        if(_observedList?.contains(t))queueRow(t.closest('.Message'));
+        else if(t.matches('img') && t.closest('.MiddleHeader .Avatar,#Settings .ProfileInfo,.MenuItem.account-menu-item'))scheduleMessageRefresh();
+    }
     document.addEventListener('load',onMediaReady,true);
     document.addEventListener('loadeddata',onMediaReady,true);
     window.addEventListener('resize',function(){try{rcFollow();scheduleMessageRefresh();}catch(e){}});
-    function refreshBindings(){bindMessageObserver();bindLayoutObserver();scheduleMessageRefresh();syncRightColumn();}
+    function refreshBindings(){bindMessageObserver();bindLayoutObserver();scheduleMessageRefresh();syncRightColumn();rcFollow();}
     function onNav(){
         applyPrivateClass();
         refreshBindings();
@@ -284,6 +330,7 @@
     window.addEventListener('hashchange',onNav);
     window.addEventListener('__twd_window_state',function(e){
         if(e.detail&&e.detail.active){refreshBindings();return;}
+        dirtyRows.clear();fullRefresh=false;
         if(_msgRaf){cancelAnimationFrame(_msgRaf);_msgRaf=0;}
         if(_rcRaf){cancelAnimationFrame(_rcRaf);_rcRaf=0;_rcTicks=0;}
     });

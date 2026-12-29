@@ -231,7 +231,7 @@ test('Telegram notify gate survives a reset hasWebNotifications flag in the curr
     // Shape of Web A's lock chunk as shipped: minifier names differ from older builds (isReaction:n).
     const sample = 'let lu;function A(){return lu||globalThis.state}function I(){return globalThis.actions}' +
         'function S(e,t){typeof e==`object`&&e!==lu&&(lu=e,t?.forceSyncOnIOs&&(globalThis.state=e))}' +
-        'function s(e){return e.settings.byKey}function Rt(){return!0}function Ct(){return!0}function Q(){return!0}' +
+        'function s(e){return e.settings.byKey}function Rt(e,t){return!t.skip}function Ct(){return!0}function Q(){return!0}' +
         'async function Bt(e){return`data:image/png;base64,AA`}' +
         'async function Ut({chat:e,message:t,isReaction:n=!1}){let r=A(),{hasWebNotifications:i}=s(r);if(!Rt(e,t))return;' +
         'let l=Ct();if(!i||!l){return}if(!l||!t.id)return;let f=await Bt(e),{title:p,body:m}={title:`T`,body:`B`};' +
@@ -240,7 +240,7 @@ test('Telegram notify gate survives a reset hasWebNotifications flag in the curr
         'new Notification(p,i)}}globalThis.notify=Ut;export{Ut as g};';
     const patched = patchTelegramNotifications(sample);
     assert.deepEqual({ ...patched, body: undefined },
-        { body: undefined, iconPatched: true, sinkPatched: true, gatePatched: true, runtimeExposed: true });
+        { body: undefined, iconPatched: true, sinkPatched: true, gatePatched: true, albumPatched: true, runtimeExposed: true });
     const again = patchTelegramNotifications(patched.body);
     assert.equal(again.body, patched.body);
     assert.equal(again.gatePatched, true);
@@ -261,6 +261,21 @@ test('Telegram notify gate survives a reset hasWebNotifications flag in the curr
     assert.equal(context.__twdTelegramRuntime.getActions(), context.actions);
     await context.notify({ chat: { id: '5' }, message: { id: 9 } });
     assert.equal(delivered.length, 1, 'a reset hasWebNotifications flag no longer drops the notification');
+    const photo = (id, extra = {}, chat = '5', isReaction = false) => context.notify({
+        chat: { id: chat }, message: { id, groupedId: '1234567890123456789', ...extra }, isReaction,
+    });
+    await photo(10, { skip: true });
+    await Promise.all(Array.from({ length: 10 }, (_, i) => photo(i + 11)));
+    assert.deepEqual(delivered.map(event => event.payload.messageId), [9, 11], 'only the first eligible photo alerts');
+    await photo(12, {}, '5', true);
+    await photo(21, {}, '6');
+    await photo(22, { groupedId: '1234567890123456790' });
+    await photo(23, { groupedId: undefined });
+    await photo(24, { groupedId: undefined });
+    context.state.currentUserId = 'second';
+    await photo(25);
+    assert.deepEqual(delivered.map(event => event.payload.messageId), [9, 11, 12, 21, 22, 23, 24, 25],
+        'reactions, other chats, albums, individual photos and accounts stay independent');
     assert.equal(context.state.settings.byKey.hasWebNotifications, false, 'Telegram state itself is not mutated');
 });
 
@@ -343,6 +358,7 @@ test('unread badges count forum threads and retry an unacknowledged update', asy
     const updates = [];
     vm.runInNewContext(block, {
         waitBody: install => install(), setInterval: fn => { sync = fn; },
+        window: { addEventListener() {} }, queueMicrotask() {}, setTimeout: () => 1,
         tgRuntime: { getGlobal: () => state }, loadTrayBaseImage: async () => {},
         makeTrayPng: count => `badge:${count}`,
         INV: async (name, payload) => {
@@ -355,6 +371,10 @@ test('unread badges count forum threads and retry an unacknowledged update', asy
     await sync();
     await sync();
     assert.deepEqual(updates, [[6, 'badge:6'], [6, 'badge:6']]);
+    state.messages.byChatId.forum.threadsById[2] = thread(3);
+    await sync();
+    assert.deepEqual(updates.at(-1), [9, 'badge:9'], 'unread topic outside the currently loaded page');
+    state.messages.byChatId.forum.threadsById[2] = thread(0);
     state.messages.byChatId.forum.threadsById[1] = thread(0);
     state.messages.byChatId.private.threadsById['-1'] = thread(0);
     await sync();

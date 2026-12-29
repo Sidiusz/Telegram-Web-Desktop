@@ -423,6 +423,52 @@ function _twdRenderRoot(content,ctx){
     });
     ctx.section('Telegram Web Desktop',card);
 }
+function _twdFrameRates(ctx,s){
+    var card=ctx.card(), defaults={fps_active:90,fps_inactive:30,fps_background:1};
+    var fields={},values=Object.assign({},defaults);
+    function save(patch){
+        Object.assign(values,patch);
+        _twdSave(patch).catch(async function(){
+            toast(T('fps_error'),'icon-close');
+            var stored=await INV('get_settings').catch(function(){return null;});
+            if(!stored)return;
+            Object.keys(patch).forEach(function(key){
+                if(values[key]===patch[key])fields[key].value=values[key]=stored[key];
+            });
+        });
+    }
+    Object.keys(defaults).forEach(function(key){
+        var row=_genNativeSettingRow(ctx.liEl,T(key),'','',null);
+        var button=row.querySelector('.ListItem-button');
+        button.removeAttribute('role');button.removeAttribute('tabindex');
+        button.classList.add('_twd-fps-row_');
+        var input=document.createElement('input');
+        fields[key]=input;
+        input.type='number';input.min='1';input.max='360';input.step='1';input.inputMode='numeric';
+        input.className='_twd-fps-input_';input.name=key;input.setAttribute('aria-label',T(key)+' (FPS)');
+        input.value=values[key]=s[key]??defaults[key];
+        input.addEventListener('keydown',function(e){
+            e.stopPropagation();
+            if(e.key==='Escape')input.value=values[key];
+            if(e.key==='Enter'||e.key==='Escape'){e.preventDefault();input.blur();}
+        });
+        input.addEventListener('change',function(){
+            if(!input.value||!input.validity.valid){
+                input.value=values[key];toast(T('fps_invalid'),'icon-close');return;
+            }
+            if(input.valueAsNumber!==values[key])save({[key]:input.valueAsNumber});
+        });
+        row._value.replaceWith(input);
+        card.appendChild(row);
+    });
+    var reset=_genButton(T('fps_reset'),null,'translucent','smaller');
+    reset.addEventListener('click',function(){
+        Object.keys(defaults).forEach(function(key){fields[key].value=defaults[key];});
+        save(defaults);
+    });
+    card.append(reset,_twdPassiveText(T('fps_hint')));
+    ctx.section(T('fps_section'),card);
+}
 function _twdRenderGeneral(content,ctx,s){
     var win=ctx.card();
     win.appendChild(_twdSwitchRow(ctx,T('st_tray'),T('st_tray_sub'),!!s.minimize_to_tray,function(v){_twdSave({minimize_to_tray:v});}));
@@ -430,6 +476,7 @@ function _twdRenderGeneral(content,ctx,s){
         _twdSave({devtools_enabled:v}).then(function(){return INV('toggle_devtools',{open:v});}).catch(function(){});
     }));
     ctx.section(T('sec_window'),win);
+    _twdFrameRates(ctx,s);
 
     var integ=ctx.card();
     integ.appendChild(_twdStaticRow(ctx,T('st_tg_links'),T('st_tg_links_sub'),T('st_open_defaults'),function(){

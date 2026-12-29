@@ -5,22 +5,40 @@ const NOTIFY_CHUNK_RE = /\/assets\/(?:lock|useMultiaccountInfo|index)-[^/]+\.js$
 const NOTIFY_MARKER = 'showMessageNotification';
 const ICON_WAIT_MS = 1500;
 
+// Web A notifies once per member of an album. Claim the group before the
+// asynchronous avatar lookup so both native notification paths share one alert.
+function __twdAlbumSeen(account, chat, message, reaction) {
+    if (reaction || !message?.groupedId || chat?.id == null) return false;
+    const seen = __twdAlbumSeen.groups ??= new Map();
+    const key = [account, chat.id, message.groupedId].join('/');
+    const now = Date.now();
+    for (const [id, expiry] of seen) {
+        if (expiry > now) break;
+        seen.delete(id);
+    }
+    if (seen.has(key)) return true;
+    if (seen.size >= 256) seen.delete(seen.keys().next().value);
+    seen.set(key, now + 120000);
+    return false;
+}
+
 // Web A downloads the chat avatar before it emits a message notification. A stalled
 // media route or an evicted avatar would otherwise hold every later notification forever.
 function patchTelegramNotifications(body) {
     const source = String(body || '');
-    if (!source.includes(NOTIFY_MARKER)) return { body: source, iconPatched: false, sinkPatched: false, gatePatched: false, runtimeExposed: false };
+    if (!source.includes(NOTIFY_MARKER)) return { body: source, iconPatched: false, sinkPatched: false, gatePatched: false, albumPatched: false, runtimeExposed: false };
     if (source.includes('function __twdNotifyIcon(')) {
         return {
             body: source,
             iconPatched: source.includes('await __twdNotifyIcon('),
             sinkPatched: source.includes('__twdNotifySink({'),
             gatePatched: source.includes('=__twdNotifyFlags('),
+            albumPatched: source.includes('if(__twdAlbumSeen('),
             runtimeExposed: source.includes('__twdTelegramRuntime=') && source.includes('setGlobal:'),
         };
     }
     const at = source.indexOf(`type:\`${NOTIFY_MARKER}\``);
-    const none = { body: source, iconPatched: false, sinkPatched: false, gatePatched: false, runtimeExposed: false };
+    const none = { body: source, iconPatched: false, sinkPatched: false, gatePatched: false, albumPatched: false, runtimeExposed: false };
     if (at < 0) return none;
     const fnStart = source.lastIndexOf('async function ', at);
     if (fnStart < 0 || at - fnStart > 4000) return none;
@@ -57,7 +75,15 @@ function patchTelegramNotifications(body) {
             segment.slice(gate.index + gate[0].length);
         gatePatched = true;
     }
-    if (!iconPatched && !sinkPatched && !gatePatched) return { body: source, iconPatched, sinkPatched, gatePatched, runtimeExposed: false };
+    const params = /\{chat:([\w$]+),message:([\w$]+),isReaction:([\w$]+)=!1\}/.exec(segment);
+    if (params && gate) {
+        const [, chat, message, reaction] = params;
+        const eligible = /if\(![\w$]+\([\w$]+,[\w$]+\)\)return;/.exec(segment);
+        const guard = 'if(__twdAlbumSeen(' + gate[3] + '?.currentUserId,' + chat + ',' + message + ',' + reaction + '))return;';
+        if (eligible) segment = segment.replace(eligible[0], () => eligible[0] + guard);
+        else if (icon) segment = segment.replace('let ' + icon[1] + '=', start => guard + start);
+    }
+    if (!iconPatched && !sinkPatched && !gatePatched) return { body: source, iconPatched, sinkPatched, gatePatched, albumPatched: false, runtimeExposed: false };
 
     // This chunk imports Web A's getGlobal/getActions; publish them for the desktop UI (Vite has no webpack registry).
     // Minifier-assigned parameter names change between Web A builds; match any identifier.
@@ -72,6 +98,7 @@ function patchTelegramNotifications(body) {
         ? `globalThis.__twdTelegramRuntime={getGlobal:()=>${getGlobal[1]}(),getActions:()=>${getActions[1]}(),setGlobal:(state,options)=>${setter}(state,options)};\n`
         : '';
     const helper = `
+${__twdAlbumSeen.toString()}
 function __twdNotifyFlags(v){return Object.assign({},v,{hasWebNotifications:!0})}
 globalThis.__twdNotifGatePatched=${gatePatched};
 function __twdNotifyIcon(load){let p;try{p=Promise.resolve(load()).catch(()=>{})}catch(_){p=Promise.resolve()}return Promise.race([p,new Promise(r=>setTimeout(r,${ICON_WAIT_MS}))])}
@@ -82,6 +109,7 @@ ${runtime}`;
         iconPatched,
         sinkPatched,
         gatePatched,
+        albumPatched: segment.includes('if(__twdAlbumSeen('),
         runtimeExposed: !!runtime,
     };
 }
@@ -92,9 +120,9 @@ async function injectTelegramNotifications(response, urlString) {
     if (u.hostname !== 'web.telegram.org' || !NOTIFY_CHUNK_RE.test(u.pathname)) return response;
     const source = await response.text();
     const patched = patchTelegramNotifications(source);
-    if (patched.iconPatched && patched.sinkPatched && patched.gatePatched && patched.runtimeExposed) console.log('[TWD-NOTIF] Telegram notification hooks installed');
+    if (patched.iconPatched && patched.sinkPatched && patched.gatePatched && patched.albumPatched && patched.runtimeExposed) console.log('[TWD-NOTIF] Telegram notification hooks installed');
     else if (source.includes(NOTIFY_MARKER)) {
-        console.warn(`[TWD-NOTIF] Telegram notification hooks partial: icon=${patched.iconPatched} sink=${patched.sinkPatched} gate=${patched.gatePatched} runtime=${patched.runtimeExposed}`);
+        console.warn(`[TWD-NOTIF] Telegram notification hooks partial: icon=${patched.iconPatched} sink=${patched.sinkPatched} gate=${patched.gatePatched} album=${patched.albumPatched} runtime=${patched.runtimeExposed}`);
     }
     return transformedJsResponse(response, patched.body);
 }
